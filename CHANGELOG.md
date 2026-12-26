@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.4.2 — 2026-12-26
 
 - **Fixed:** with deduplication on, an `add()` without a group went to `common` whatever core's `defaultGroup` was — `config/di.php` built `DeduplicatingStorageFactory` without it — so the upload landed in another group, under that group's policy. The wiring now passes `params['rasuvaeff/yii3-filestorage']['defaultGroup']` to the factory (new optional constructor argument `defaultGroup`), and `create()` uses it unless its own `defaultGroup` argument is passed, which still wins. A factory constructed without one keeps `common`. No new params key. See `UPGRADE.md`.
 - **Fixed:** a read that returned nothing before the end of the stream — a stalled source — ended the hashing pass, and the part that had arrived was hashed as the complete body. `DeduplicatingStorage::add()` then reserved, stored and committed a truncated object; it now throws `AddException` (previous: `StoreException`) with no object, row or reservation written. `filestorage:deduplicate` repointed the row at the truncated content's key; it now counts the row as failed (`failed <id>: …`) before anything is reserved, leaves its object, hash and size alone and goes on to the summary and the resume cursor. Both loops follow core's `Storage::hashWithinLimit()`: an empty read ends the pass only at EOF.
