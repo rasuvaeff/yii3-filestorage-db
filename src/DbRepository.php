@@ -229,6 +229,8 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface, Bat
      * `group_name IN (...)`; an empty list is no rows, answered without a
      * statement — never every row.
      *
+     * @param list<non-empty-string>|null $groupNames
+     *
      * @return iterable<int, File>
      *
      * @throws InvalidFileRowException

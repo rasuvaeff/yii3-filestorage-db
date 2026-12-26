@@ -82,23 +82,8 @@ final readonly class DedupSettings
         }
 
         $defaults = new self();
-        $scope = $params['scope'] ?? $defaults->scope;
-        if (!$scope instanceof DedupScope) {
-            $scope = \is_string($scope) ? DedupScope::tryFrom($scope) : null;
-        }
-        if ($scope === null) {
-            throw new InvalidConfigException(sprintf(
-                'deduplication.scope must be one of: %s',
-                implode(', ', array_column(DedupScope::cases(), 'value')),
-            ));
-        }
-
-        $maxBytes = \array_key_exists('maxBytes', $params) ? $params['maxBytes'] : $defaults->maxBytes;
-        if ($maxBytes !== null && (!\is_int($maxBytes) || $maxBytes < 1)) {
-            throw new InvalidConfigException(
-                'deduplication.maxBytes must be a positive whole number of bytes, or null for no limit',
-            );
-        }
+        $scope = self::scope($params['scope'] ?? $defaults->scope);
+        $maxBytes = self::maxBytes(\array_key_exists('maxBytes', $params) ? $params['maxBytes'] : $defaults->maxBytes);
 
         try {
             return new self(
@@ -121,6 +106,40 @@ final readonly class DedupSettings
     public function withScope(DedupScope $scope): self
     {
         return new self($scope, $this->maxBytes, $this->reservationTtl, $this->deleteGracePeriod);
+    }
+
+    /**
+     * @throws InvalidConfigException
+     */
+    private static function scope(mixed $value): DedupScope
+    {
+        if ($value instanceof DedupScope) {
+            return $value;
+        }
+
+        return (\is_string($value) ? DedupScope::tryFrom($value) : null) ?? throw new InvalidConfigException(sprintf(
+            'deduplication.scope must be one of: %s',
+            implode(', ', array_column(DedupScope::cases(), 'value')),
+        ));
+    }
+
+    /**
+     * @return int<1, max>|null
+     *
+     * @throws InvalidConfigException
+     */
+    private static function maxBytes(mixed $value): ?int
+    {
+        if ($value === null) {
+            return null;
+        }
+        if (!\is_int($value) || $value < 1) {
+            throw new InvalidConfigException(
+                'deduplication.maxBytes must be a positive whole number of bytes, or null for no limit',
+            );
+        }
+
+        return $value;
     }
 
     /**
