@@ -47,6 +47,14 @@ use Yiisoft\Db\Connection\ConnectionInterface;
 // deduplicating storage and its ledger) always refuses.
 $globalMaintenanceAccess = (bool) ($params['rasuvaeff/yii3-filestorage-db']['globalMaintenanceAccess'] ?? false);
 
+// Core's parameter, not one of this package's: the deduplicating facade stands
+// in for core's, so a group-less add() must go where core's would. In an
+// application `yiisoft/config` merges every package's params into this one
+// array; read alone (this package's own tests) core's key is absent, and the
+// factory then keeps its own default.
+$defaultGroup = $params['rasuvaeff/yii3-filestorage']['defaultGroup'] ?? null;
+$defaultGroup = is_string($defaultGroup) && $defaultGroup !== '' ? $defaultGroup : null;
+
 return [
     // the migrations resolve these by type through Injector::make(), so the
     // repository, the ledger and the schema can never disagree about a name
@@ -173,6 +181,7 @@ return [
         scopes: $scopes,
         keys: $keys,
         extensions: $extensions,
+        defaultGroup: $defaultGroup,
     ),
 
     // The migration for existing data. It lives here rather than in core

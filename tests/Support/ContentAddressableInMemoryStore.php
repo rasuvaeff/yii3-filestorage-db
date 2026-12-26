@@ -38,6 +38,9 @@ final class ContentAddressableInMemoryStore implements ContentAddressableStoreIn
     /** @var (Closure(StreamInterface): StreamInterface)|null */
     private ?Closure $nextStreamWrapper = null;
 
+    /** @var array<string, Closure(StreamInterface): StreamInterface> */
+    private array $streamWrappers = [];
+
     /** @var int<0, max>|null */
     private ?int $reuseSize = null;
 
@@ -98,6 +101,17 @@ final class ContentAddressableInMemoryStore implements ContentAddressableStoreIn
     public function wrapNextStream(Closure $wrapper): void
     {
         $this->nextStreamWrapper = $wrapper;
+    }
+
+    /**
+     * Wraps every stream of the object at this path — the hashing pass and the
+     * publish alike read a source that misbehaves the same way each time.
+     *
+     * @param Closure(StreamInterface): StreamInterface $wrapper
+     */
+    public function wrapStreamsOf(string $relativePath, Closure $wrapper): void
+    {
+        $this->streamWrappers[$relativePath] = $wrapper;
     }
 
     #[Override]
@@ -216,6 +230,10 @@ final class ContentAddressableInMemoryStore implements ContentAddressableStoreIn
         if ($stream instanceof StreamInterface && $this->nextStreamWrapper instanceof Closure) {
             $stream = ($this->nextStreamWrapper)($stream);
             $this->nextStreamWrapper = null;
+        }
+
+        if ($stream instanceof StreamInterface && isset($this->streamWrappers[$file->relativePath])) {
+            $stream = ($this->streamWrappers[$file->relativePath])($stream);
         }
 
         return $stream;

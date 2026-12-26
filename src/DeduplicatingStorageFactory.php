@@ -39,6 +39,19 @@ use Rasuvaeff\Yii3Filestorage\Store\StoreRegistry;
  */
 final readonly class DeduplicatingStorageFactory
 {
+    /**
+     * How many arguments `create()` receives when `$defaultGroup` is among
+     * them — it is the last one, by position or by name.
+     */
+    private const int ARGUMENTS_WITH_DEFAULT_GROUP = 6;
+
+    /**
+     * @param non-empty-string|null $defaultGroup The group an `add()` without
+     *        one goes to — the base facade's. `config/di.php` passes core's
+     *        `defaultGroup` parameter, so replacing `StorageInterface` with
+     *        this factory's product does not move group-less uploads to
+     *        another group and another policy. Null: `create()`'s own default.
+     */
     public function __construct(
         private StorageInterface $unique,
         private StoreRegistry $stores,
@@ -51,10 +64,15 @@ final readonly class DeduplicatingStorageFactory
         private ?FileScopeProviderInterface $scopes = null,
         private ?ContentAddressedKeyGeneratorInterface $keys = null,
         private ?ExtensionMap $extensions = null,
+        private ?string $defaultGroup = null,
     ) {}
 
     /**
      * @param non-empty-string|null $storeName Defaults to the registry's default store.
+     * @param string $defaultGroup Passed, it wins. Left out, the group the
+     *        factory was constructed with is used — under this package's DI
+     *        wiring that is core's `defaultGroup` parameter — and `common`
+     *        only when the factory was given none.
      *
      * @throws InvalidConfigException When the store cannot deduplicate safely:
      *         no atomic put-if-absent, a ledger on another connection, content
@@ -72,6 +90,13 @@ final readonly class DeduplicatingStorageFactory
         DateInterval $deleteGracePeriod = new DateInterval('PT1H'),
         string $defaultGroup = 'common',
     ): DeduplicatingStorage {
+        // The parameter's default cannot say "not passed", and changing it is
+        // a signature change. The argument count can: `$defaultGroup` is the
+        // last parameter, so it was passed exactly when all six were.
+        if (\func_num_args() < self::ARGUMENTS_WITH_DEFAULT_GROUP) {
+            $defaultGroup = $this->defaultGroup ?? $defaultGroup;
+        }
+
         $store = $this->stores->get($storeName);
 
         if (!$store instanceof ContentAddressableStoreInterface) {

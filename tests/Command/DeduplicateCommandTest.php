@@ -39,8 +39,10 @@ use Rasuvaeff\Yii3FilestorageDb\Tests\Support\ContentAddressableInMemoryStore;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\FixedKeyGenerator;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\FixedScope;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\InterceptingConnection;
+use Rasuvaeff\Yii3FilestorageDb\Tests\Support\NonSeekableStream;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\SpyStream;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\SqliteDatabase;
+use Rasuvaeff\Yii3FilestorageDb\Tests\Support\StallingStream;
 use Rasuvaeff\Yii3FilestorageDb\Timestamps;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
@@ -51,6 +53,7 @@ use Testo\Expect;
 use Testo\Lifecycle\AfterTest;
 use Testo\Lifecycle\BeforeTest;
 use Testo\Test;
+use Yiisoft\Db\Query\Query;
 use Yiisoft\Test\Support\Clock\StaticClock;
 
 #[Test]
@@ -1134,20 +1137,102 @@ final class DeduplicateCommandTest
     }
 
     /**
-     * A stalled body is read until it stops delivering, not until it claims to
-     * be finished.
+     * A read that returns nothing before the end is a stall, not the end.
+     * Taken for the end, the part that had arrived was hashed as the whole
+     * object and the row was repointed at that truncated content's key. The
+     * row fails instead — untouched, with nothing reserved — and the run goes
+     * on to the other rows, the summary and the resume cursor.
+     *
+     * @param \Closure(StreamInterface): StreamInterface $stall
      */
-    public function anEmptyReadEndsTheHashingPassOfAStalledBody(): void
+    #[DataProvider('stalledObjectsProvider')]
+    public function aStalledObjectIsAFailedRowAndTheRunGoesOn(\Closure $stall, string $message): void
     {
-        $this->store('a', 'hello');
-        $this->store->wrapNextStream(
-            fn(StreamInterface $stream): StreamInterface => new SpyStream($stream, neverEof: true),
+        $this->store('a', 'alpha');
+        $stalled = $this->store('b', 'hello world');
+        $this->store('c', 'gamma');
+        $this->store->wrapStreamsOf($stalled->relativePath, $stall);
+
+        $tester = $this->run(['--apply' => true]);
+        $display = $this->display($tester);
+
+        Assert::same($tester->getStatusCode(), Command::FAILURE);
+        Assert::string($display)->contains("failed b: {$message}");
+        Assert::string($display)->contains('Migrated 2 of 3 rows; 0 already shared, 0 skipped, 1 failed.');
+        Assert::string($display)->contains('Last id: c — resume with --after=c');
+        Assert::string($display)->contains('1 row could not be migrated.');
+
+        Assert::same($this->repository->find('b')?->toArray(), $stalled->toArray());
+        Assert::same($this->store->bytesAt($stalled->relativePath), 'hello world');
+        foreach (['', 'hello', 'hello world'] as $part) {
+            Assert::null($this->ledger->find($this->blobFor('common', $part)), "nothing was reserved for \"{$part}\"");
+        }
+        Assert::same((new Query($this->database->db))->from('filestorage_blob_reservation')->count(), 0);
+        Assert::same((new Query($this->database->db))->from('filestorage_blob')->count(), 2);
+
+        Assert::same($this->repository->find('a')?->relativePath, $this->blobFor('common', 'alpha')->relativePath());
+        Assert::same($this->repository->find('c')?->relativePath, $this->blobFor('common', 'gamma')->relativePath());
+    }
+
+    public static function stalledObjectsProvider(): iterable
+    {
+        $hashing = 'Could not hash the object: the stream returned no bytes before EOF';
+
+        yield 'before the first byte' => [
+            static fn(StreamInterface $stream): StreamInterface => StallingStream::midStream((string) $stream),
+            $hashing,
+        ];
+        yield 'after five bytes' => [
+            static fn(StreamInterface $stream): StreamInterface => StallingStream::after((string) $stream, 5),
+            $hashing,
+        ];
+        yield 'after the last byte, without reporting the end' => [
+            static fn(StreamInterface $stream): StreamInterface => new SpyStream($stream, neverEof: true),
+            $hashing,
+        ];
+        // a body that cannot seek is spooled by Upload::fromStream() before it
+        // is hashed, and the stall surfaces in that copy, as core's exception
+        yield 'while a body that cannot seek is spooled' => [
+            static fn(StreamInterface $stream): StreamInterface => new NonSeekableStream(
+                StallingStream::after((string) $stream, 5),
+            ),
+            'Upload stream returned no bytes before EOF',
+        ];
+    }
+
+    /**
+     * A dry run reads the object too, and reports the same failure: "would
+     * move" for a row whose hash could not be computed would name a key the
+     * real run never lands on.
+     */
+    public function aStalledObjectFailsTheDryRunToo(): void
+    {
+        $stalled = $this->store('a', 'hello world');
+        $this->store->wrapStreamsOf(
+            $stalled->relativePath,
+            static fn(StreamInterface $stream): StreamInterface => StallingStream::after((string) $stream, 5),
         );
 
-        $this->run(['--apply' => true]);
+        $tester = $this->run();
+        $display = $this->display($tester);
 
-        $record = $this->ledger->find($this->blobFor('common', 'hello'));
-        Assert::same($record?->size, 5);
-        Assert::same($this->repository->find('a')?->contentHash, hash('sha256', 'hello'));
+        Assert::same($tester->getStatusCode(), Command::FAILURE);
+        Assert::string($display)->contains('failed a: Could not hash the object');
+        Assert::string($display)->notContains('would move a');
+        Assert::string($display)->contains('Would migrate 0 of 1 row; 0 already shared, 0 skipped, 1 failed.');
+    }
+
+    /**
+     * An empty read that coincides with the end is the end, not a stall.
+     */
+    public function anEmptyReadAtTheEndOfTheObjectEndsTheHashingPass(): void
+    {
+        $file = $this->store('a', 'hello');
+        $this->store->wrapNextStream(
+            static fn(StreamInterface $stream): StreamInterface => StallingStream::atEnd((string) $stream),
+        );
+
+        Assert::same($this->run()->getStatusCode(), Command::SUCCESS);
+        Assert::same($this->repository->find('a')?->relativePath, $file->relativePath);
     }
 }

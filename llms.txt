@@ -201,6 +201,10 @@ StorageInterface::class => static fn (DeduplicatingStorageFactory $f): StorageIn
         dedupMaxBytes: 104_857_600,       // above this: the unique path
         reservationTtl: new DateInterval('PT15M'),
         deleteGracePeriod: new DateInterval('PT1H'),   // > 0, as reservationTtl
+        // defaultGroup: omit it — a group-less add() then goes to core's
+        // params['rasuvaeff/yii3-filestorage']['defaultGroup'], which this
+        // package's DI hands the factory (`new DeduplicatingStorageFactory(...,
+        // defaultGroup: ...)`; without one: 'common'). Passed here, it wins.
     );
 ```
 
@@ -233,7 +237,8 @@ refuse that pair. Core's local `FileSystemStore` / `PublicFileSystemStore` are
 content-addressable since core 0.10 and accepted; a single-tenant web root can
 use `new FlatSha256KeyGenerator(prefix: 'blobs')` + `FlatSiblingLayout`.
 
-`add()`: hash (stops at the group's `maxBytes` → `UploadSizeException`) →
+`add()`: hash (stops at the group's `maxBytes` → `UploadSizeException`; a read
+returning nothing before EOF → `AddException`, nothing written) →
 `reserve()` → `putIfAbsent()` → `commit()`; `release()` on any failure. Above
 `dedupMaxBytes`: the base facade's `add()` into this same store. `remove()`:
 `releaseFile()`; shared bytes are never deleted there, a unique-path row's
@@ -291,6 +296,10 @@ Rules:
 4. **Under tenancy the reclaim step moves.** `gc --orphans` refuses while a scope
    provider is bound, so run the migration per tenant and the sweep once, from a
    maintenance entry point with the provider unbound. The closing line says so.
+5. A read returning nothing before EOF (a stalled source) fails that row —
+   `failed <id>: …`, nothing reserved, the row keeps its object, hash and size —
+   and the run goes on to the summary and the cursor. It is never hashed as a
+   complete object.
 
 ### Value objects and exceptions
 

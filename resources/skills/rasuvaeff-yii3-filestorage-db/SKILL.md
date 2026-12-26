@@ -70,6 +70,10 @@ delete. Namespace `Rasuvaeff\Yii3FilestorageDb\`. Full API reference:
    can have drifted. Pairing the real hash with a stale size in the ledger makes
    every later add of that content fail on the size check.
 
+   An empty read ends the hashing pass only at EOF; before it, it is a stalled
+   source and a failure (`AddException` from `add()`, a failed row in the
+   command) — never the end of the body.
+
 9. **`DeduplicatingStorage` and `filestorage:deduplicate` must compute the same
    content key.** Same `DedupScope`, same key generator, same `ExtensionMap`:
    the live path passes `extensionFor($detectedType)`, the command

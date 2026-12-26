@@ -9,6 +9,7 @@ use Override;
 use Psr\Clock\ClockInterface;
 use Psr\Http\Message\StreamFactoryInterface;
 use Rasuvaeff\Yii3Filestorage\Exception\InvalidConfigException;
+use Rasuvaeff\Yii3Filestorage\Exception\StoreException;
 use Rasuvaeff\Yii3Filestorage\File;
 use Rasuvaeff\Yii3Filestorage\Mime\ExtensionMap;
 use Rasuvaeff\Yii3Filestorage\Path\ContentAddressedKeyGeneratorInterface;
@@ -351,8 +352,18 @@ final class DeduplicateCommand extends Command
             return Outcome::Skipped;
         }
 
-        $upload = Upload::fromStream($stream, $file->originalName, $this->streams);
-        [$hash, $size] = $this->digest($upload);
+        try {
+            // `fromStream()` belongs in here too: a body that cannot seek is
+            // spooled first, and that copy fails on a stalled source as well.
+            [$hash, $size] = $this->digest(Upload::fromStream($stream, $file->originalName, $this->streams));
+        } catch (Throwable $e) {
+            // Before anything is reserved or written: the row keeps its
+            // object, hash and size, and the run goes on to the summary and
+            // the resume cursor.
+            $io->text(sprintf('  failed %s: %s', $file->id, $e->getMessage()));
+
+            return Outcome::Failed;
+        }
 
         // Checked again against the *counted* number. The pre-check above uses
         // the recorded row size, and this class already documents that the row
@@ -497,6 +508,8 @@ final class DeduplicateCommand extends Command
      * later add of that same content.
      *
      * @return array{non-empty-string, int<0, max>}
+     *
+     * @throws StoreException When a read returns nothing before the end.
      */
     private function digest(Upload $upload): array
     {
@@ -506,8 +519,12 @@ final class DeduplicateCommand extends Command
 
         while (!$stream->eof()) {
             $chunk = $stream->read(self::CHUNK);
-            if ($chunk === '') {
-                break;
+            // An empty chunk is the end only when the stream says so, and then
+            // the loop condition ends the pass. Before that it is a stalled
+            // source: taking it for the end would repoint the row at the key
+            // of whatever part had arrived.
+            if ($chunk === '' && !$stream->eof()) {
+                throw new StoreException('Could not hash the object: the stream returned no bytes before EOF');
             }
 
             $size += \strlen($chunk);

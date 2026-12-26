@@ -96,7 +96,9 @@ template's: `PublicVisibility`/`ProtectedVisibility` off and the regex for
 39 Not Covered), 7 ignored, MSI 90.72%, covered MSI 94.91%; locally the same
 way on 2026-12-26, with `ExactId` and the widening migration in: 903 mutants,
 80 undetected (41 Escaped, 39 Not Covered), 7 timed out, 7 ignored, MSI
-91.07%. The undetected fall into these groups, none of which a test can kill
+91.07%; after the stalled-read and default-group fixes: 916 mutants, the same
+80 undetected, 11 timed out (the four new ones are the hashing loops spinning
+on a stalled stream once the `throw` is mutated away), MSI 91.20%. The undetected fall into these groups, none of which a test can kill
 without inventing a scenario the schema or the driver rules out:
 
 | Group | Example | Why no test kills it |
@@ -192,6 +194,32 @@ MSI without any test getting worse.
   have drifted — that is what `filestorage:verify --deep` exists to find.
   Reserving one number while committing another makes every later add of the
   same content fail on the ledger's size check.
+- **An empty read is the end only at EOF.** Both hashing loops
+  (`DeduplicatingStorage::digestWithinLimit()`, `DeduplicateCommand::digest()`)
+  throw `StoreException` on `''` while `eof()` is false — the rule of core's
+  `Storage::hashWithinLimit()`, written without its `break`: at EOF the loop
+  condition ends the pass, and a `break` there is a mutant no test can tell
+  from `continue`. A stalled source that was
+  taken for the end got its first part hashed, reserved and stored as the
+  whole body. `add()` turns it into `AddException` with nothing written; the
+  command counts the row as failed *before* reserving, so the row keeps its
+  object, hash and size and the run reaches the summary and the cursor. The
+  command's `try` also covers `Upload::fromStream()`: a body that cannot seek
+  is spooled there, and that copy meets the same stall. `StallingStream` in
+  `tests/Support` is a copy of core's double — core's test namespace is not a
+  dependency.
+- **The factory's default group is core's, read from core's params.**
+  `config/di.php` passes `params['rasuvaeff/yii3-filestorage']['defaultGroup']`
+  to `DeduplicatingStorageFactory` (`?? null`: read alone, as
+  `ConfigWiringTest` reads it, core's key is absent and the factory keeps
+  `common`). No params key of this package's own — the deduplication params
+  come in a later breaking wave. `create()` keeps its `string $defaultGroup =
+  'common'` signature (a changed default is a BC break for roave), so "was it
+  passed?" is answered by `func_num_args()`: it is the last parameter, and a
+  named `defaultGroup:` counts as all six. A parameter added after it breaks
+  that rule — add new ones to the constructor instead.
+  `ConfigWiringTest::aGroupLessAddThroughTheDocumentedOverrideLandsInCoresDefaultGroup`
+  runs the recipe with both packages' params in one array.
 - **`DeduplicateCommand` lives here, not in core.** It must produce
   byte-identical content keys to the `DeduplicatingStorage` the application
   configured — same `DedupScope`, same scope provider — and it commits through a

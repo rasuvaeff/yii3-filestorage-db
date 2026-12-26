@@ -7,6 +7,7 @@ namespace Rasuvaeff\Yii3FilestorageDb\Tests;
 use DateInterval;
 use DateTimeImmutable;
 use Nyholm\Psr7\Factory\Psr17Factory;
+use Psr\Http\Message\StreamInterface;
 use Rasuvaeff\Yii3Filestorage\Exception\AddException;
 use Rasuvaeff\Yii3Filestorage\Exception\InvalidConfigException;
 use Rasuvaeff\Yii3Filestorage\Exception\PolicyViolationException;
@@ -53,6 +54,7 @@ use Rasuvaeff\Yii3FilestorageDb\Tests\Support\PinnedProxyUrls;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\SlashRefusingKeyGenerator;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\SpyStream;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\SqliteDatabase;
+use Rasuvaeff\Yii3FilestorageDb\Tests\Support\StallingStream;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\UnsizedStream;
 use Testo\Assert;
 use Testo\Codecov\Covers;
@@ -870,6 +872,7 @@ final class DeduplicatingStorageTest
         ?MimeTypeDetectorInterface $mimeTypeDetector = null,
         ?ExtensionMap $extensions = null,
         ?\Rasuvaeff\Yii3Filestorage\Id\IdGeneratorInterface $idGenerator = null,
+        ?string $defaultGroup = null,
     ): DeduplicatingStorageFactory {
         $stores ??= new StoreRegistry([$this->store]);
         $clock = new StaticClock($this->at('00:00'));
@@ -887,6 +890,7 @@ final class DeduplicatingStorageTest
             scopes: $scopes,
             keys: $keys,
             extensions: $extensions,
+            defaultGroup: $defaultGroup,
         );
     }
 
@@ -1049,18 +1053,108 @@ final class DeduplicatingStorageTest
     }
 
     /**
-     * A body that stalls instead of reporting its end still has the bytes it
-     * delivered hashed and counted: an empty read ends the loop.
+     * The deduplicating facade stands in for the base one, so an `add()`
+     * without a group has to go where the base facade would send it: core's
+     * `defaultGroup`, which `config/di.php` hands the factory. It used to be
+     * `common` whatever core was configured with — the upload then landed in
+     * another group, under that group's policy. A group named in `create()`
+     * still wins, and a factory built without one keeps `common`.
+     *
+     * @param array<array-key, mixed> $arguments
      */
-    public function anEmptyReadEndsTheDigestEvenWhenTheStreamNeverReportsItsEnd(): void
+    #[DataProvider('defaultGroupsProvider')]
+    public function aGroupLessAddGoesToTheFactorysGroupUnlessCreateNamesOne(
+        ?string $factoryGroup,
+        array $arguments,
+        string $expected,
+    ): void {
+        $storage = $this->factory(defaultGroup: $factoryGroup)->create(...$arguments);
+
+        Assert::same($storage->add($this->upload('hello'))->groupName, $expected);
+        Assert::same($storage->add($this->upload('hello'), 'named')->groupName, 'named');
+    }
+
+    public static function defaultGroupsProvider(): iterable
+    {
+        $fiveArguments = [
+            DedupScope::TenantGroup,
+            null,
+            104_857_600,
+            new DateInterval('PT15M'),
+            new DateInterval('PT1H'),
+        ];
+
+        yield 'the factory\'s group' => ['media', [], 'media'];
+        yield 'the factory\'s group, another argument named' => ['media', ['scope' => DedupScope::Tenant], 'media'];
+        yield 'the factory\'s group, every other argument positional' => ['media', $fiveArguments, 'media'];
+        yield 'create() names one' => ['media', ['defaultGroup' => 'docs'], 'docs'];
+        yield 'create() names the library default' => ['media', ['defaultGroup' => 'common'], 'common'];
+        yield 'create() names one positionally' => ['media', [...$fiveArguments, 'docs'], 'docs'];
+        yield 'a factory built without one' => [null, [], 'common'];
+        yield 'a factory built without one, create() names one' => [null, ['defaultGroup' => 'docs'], 'docs'];
+    }
+
+    /**
+     * A read that returns nothing before the end is a stall, not the end.
+     * Taking it for the end hashed and stored the part that had arrived as if
+     * it were the whole upload. It is the add failing, as in the base facade,
+     * and nothing is left behind: no object, no row, no reservation.
+     *
+     * @param \Closure(Psr17Factory): StreamInterface $body
+     */
+    #[DataProvider('stalledBodiesProvider')]
+    public function aStalledReadIsAnAddExceptionAndNothingIsWritten(\Closure $body): void
+    {
+        // no detector: it reads the head too, and this is about the hashing pass
+        $storage = $this->factory(mimeTypeDetector: new NoMimeTypeDetector())->create();
+        $refused = null;
+
+        try {
+            $storage->add(Upload::fromStream($body($this->factory), 'a.txt', $this->factory));
+        } catch (AddException $e) {
+            $refused = $e;
+        }
+
+        Assert::same($refused?->getMessage(), 'Failed to read the upload while hashing it');
+        Assert::instanceOf($refused?->getPrevious(), StoreException::class);
+        Assert::same(
+            $refused?->getPrevious()?->getMessage(),
+            'Could not hash upload: the stream returned no bytes before EOF',
+        );
+        Assert::same($this->store->writeCount(), 0);
+        foreach (['filestorage_file', 'filestorage_blob', 'filestorage_blob_reservation'] as $table) {
+            Assert::same((new \Yiisoft\Db\Query\Query($this->database->db))->from($table)->count(), 0, $table);
+        }
+    }
+
+    public static function stalledBodiesProvider(): iterable
+    {
+        yield 'before the first byte' => [
+            static fn(): StreamInterface => StallingStream::midStream('hello world'),
+        ];
+        yield 'after five bytes' => [
+            static fn(): StreamInterface => StallingStream::after('hello world', 5),
+        ];
+        yield 'after the last byte, without reporting the end' => [
+            static fn(Psr17Factory $factory): StreamInterface => new SpyStream(
+                $factory->createStream('hello'),
+                neverEof: true,
+            ),
+        ];
+    }
+
+    /**
+     * An empty read that coincides with the end is the end: the loop stops
+     * there and the upload is stored, it is not mistaken for a stall.
+     */
+    public function anEmptyReadAtTheEndOfTheBodyEndsTheDigest(): void
     {
         $storage = $this->factory(mimeTypeDetector: new NoMimeTypeDetector())->create();
-        $stream = new SpyStream($this->factory->createStream('hello'), neverEof: true);
 
-        $file = $storage->add(Upload::fromStream($stream, 'a.txt', $this->factory));
+        $file = $storage->add(Upload::fromStream(StallingStream::atEnd('hello'), 'a.txt', $this->factory));
 
-        Assert::same($file->size, 5);
-        Assert::same($file->contentHash, hash('sha256', 'hello'));
+        Assert::same($file->contentHash, hash('sha256', ''));
+        Assert::same($file->size, 0);
     }
 
     /**
