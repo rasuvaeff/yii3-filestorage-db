@@ -1084,9 +1084,9 @@ final class DeduplicatingStorageTest
 
         // no cap: hashed and shared whatever its size, under the global scope
         Assert::same($file->contentHash, hash('sha256', $contents));
-        Assert::string($file->relativePath)->startsWith('sha/');
+        Assert::true(str_starts_with($file->relativePath, 'sha/'));
         Assert::string($file->relativePath)->notContains('shared');
-        Assert::string($tenantKeyed->relativePath)->startsWith('sha/shared/');
+        Assert::true(str_starts_with($tenantKeyed->relativePath, 'sha/shared/'));
 
         // the grace period is the settings': three hours after the remove
         $storage = $this->factory(settings: $settings)->create();

@@ -261,9 +261,9 @@ final class ConfigWiringTest
 
         $shared = $storage->add(Upload::fromStream($http->createStream('hello'), 'a.txt', $http));
         $unique = $storage->add(Upload::fromStream($http->createStream('hello!'), 'b.txt', $http));
-        Assert::string($shared->relativePath)->startsWith('sha/');
+        Assert::true(str_starts_with($shared->relativePath, 'sha/'));
         Assert::string($shared->relativePath)->notContains('shared');
-        Assert::string($unique->relativePath)->notStartsWith('sha/');
+        Assert::false(str_starts_with($unique->relativePath, 'sha/'));
 
         // the command, without an option: the same scope and the same cap
         $tester = new CommandTester($container->get(DeduplicateCommand::class));
