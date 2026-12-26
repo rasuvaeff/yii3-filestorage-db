@@ -34,6 +34,7 @@ use Rasuvaeff\Yii3FilestorageDb\DbBlobLedger;
 use Rasuvaeff\Yii3FilestorageDb\DbRepository;
 use Rasuvaeff\Yii3FilestorageDb\DeduplicatingStorageFactory;
 use Rasuvaeff\Yii3FilestorageDb\DedupScope;
+use Rasuvaeff\Yii3FilestorageDb\DedupSettings;
 use Rasuvaeff\Yii3FilestorageDb\FileRowMapper;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\ContentAddressableInMemoryStore;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\FixedKeyGenerator;
@@ -45,11 +46,11 @@ use Rasuvaeff\Yii3FilestorageDb\Tests\Support\SqliteDatabase;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\StallingStream;
 use Rasuvaeff\Yii3FilestorageDb\Timestamps;
 use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Exception\InvalidOptionException;
 use Symfony\Component\Console\Tester\CommandTester;
 use Testo\Assert;
 use Testo\Codecov\Covers;
 use Testo\Data\DataProvider;
-use Testo\Expect;
 use Testo\Lifecycle\AfterTest;
 use Testo\Lifecycle\BeforeTest;
 use Testo\Test;
@@ -391,34 +392,6 @@ final class DeduplicateCommandTest
         Assert::same($this->store->writeCount(), $writes);
     }
 
-    public function aZeroGracePeriodIsRefused(): void
-    {
-        Expect::exception(\InvalidArgumentException::class)->withMessageContaining('deleteGracePeriod');
-
-        new DeduplicateCommand(
-            stores: new StoreRegistry([$this->store]),
-            repository: $this->repository,
-            ledger: $this->ledger,
-            streams: $this->factory,
-            clock: new StaticClock($this->at('01:00')),
-            deleteGracePeriod: new DateInterval('PT0S'),
-        );
-    }
-
-    public function aZeroReservationTtlIsRefused(): void
-    {
-        Expect::exception(\InvalidArgumentException::class)->withMessageContaining('reservationTtl');
-
-        new DeduplicateCommand(
-            stores: new StoreRegistry([$this->store]),
-            repository: $this->repository,
-            ledger: $this->ledger,
-            streams: $this->factory,
-            clock: new StaticClock($this->at('01:00')),
-            reservationTtl: new DateInterval('PT0S'),
-        );
-    }
-
     /**
      * The refusal has to say which values are acceptable, or the operator's next
      * move is another guess.
@@ -428,7 +401,7 @@ final class DeduplicateCommandTest
         $display = $this->display($this->run(['--scope' => 'per-user']));
 
         Assert::string($display)->contains('Use one of: tenant-group, tenant, global.');
-        Assert::string($display)->contains('DeduplicatingStorageFactory::create()');
+        Assert::string($display)->contains('the deduplication.scope parameter');
     }
 
     /**
@@ -457,16 +430,88 @@ final class DeduplicateCommandTest
     }
 
     /**
-     * The cap is opt-out, not always-on: zero means "no cap", and a row larger
-     * than any sane default still migrates when the operator asks for it.
+     * "No cap" is said in one place: `deduplication.maxBytes => null`. A row
+     * larger than any sane default then migrates without an option.
      */
-    public function aZeroCapMeansNoCap(): void
+    public function aNullCapInTheSettingsMeansNoCap(): void
+    {
+        $contents = str_repeat('x', 300_000);
+        $this->store('a', $contents);
+
+        $this->run(['--apply' => true], settings: new DedupSettings(maxBytes: null));
+
+        Assert::same($this->repository->find('a')?->relativePath, $this->blobFor('common', $contents)->relativePath());
+    }
+
+    /**
+     * Leaving `--max-bytes` out means the configured cap, the one the live
+     * path applies — not a default of the command's own that could differ
+     * from it. Passing the option overrides it for this run.
+     */
+    public function leavingMaxBytesOutMeansTheConfiguredCap(): void
+    {
+        $unique = $this->store('a', 'hello')->relativePath;
+        $settings = new DedupSettings(maxBytes: 4);
+
+        $display = $this->display($this->run(['--apply' => true], settings: $settings));
+
+        Assert::string($display)->contains('skipping a: 5 bytes is over --max-bytes');
+        Assert::same($this->repository->find('a')?->relativePath, $unique);
+
+        $this->run(['--apply' => true, '--max-bytes' => '5'], settings: $settings);
+
+        Assert::same($this->repository->find('a')?->relativePath, $this->blobFor('common', 'hello')->relativePath());
+    }
+
+    /**
+     * Leaving `--scope` out means the configured scope, which is what the
+     * running storage keys uploads with.
+     */
+    public function leavingScopeOutMeansTheConfiguredScope(): void
     {
         $this->store('a', 'hello');
 
-        $this->run(['--apply' => true, '--max-bytes' => '0']);
+        $display = $this->display(
+            $this->run(['--apply' => true], settings: new DedupSettings(scope: DedupScope::Global)),
+        );
 
-        Assert::same($this->repository->find('a')?->relativePath, $this->blobFor('common', 'hello')->relativePath());
+        Assert::string($display)->contains('Scope global,');
+        Assert::same(
+            $this->repository->find('a')?->relativePath,
+            $this->blobFor('common', 'hello', DedupScope::Global)->relativePath(),
+        );
+    }
+
+    /**
+     * One meaning for a bounding option, the one core's commands have: a
+     * positive whole number. `--max-bytes=0` used to lift the cap and
+     * `--limit=0` meant one row; `100MB` read as a number is zero, and an
+     * unanchored pattern takes `x100` for 100. All refused, nothing migrated.
+     */
+    #[DataProvider('badNumbersProvider')]
+    public function aBoundingOptionThatIsNotAPositiveWholeNumberIsRefused(string $option, string $value): void
+    {
+        $unique = $this->store('a', 'hello')->relativePath;
+        $refused = null;
+
+        try {
+            $this->run(['--apply' => true, "--{$option}" => $value]);
+        } catch (InvalidOptionException $e) {
+            $refused = $e->getMessage();
+        }
+
+        Assert::same($refused, sprintf('--%s must be a positive whole number, got "%s"', $option, $value));
+        Assert::same($this->repository->find('a')?->relativePath, $unique);
+        Assert::same($this->store->writeCount(), 1);
+    }
+
+    public static function badNumbersProvider(): iterable
+    {
+        foreach (['limit', 'max-bytes'] as $option) {
+            foreach (['0', '-1', '100MB', 'x100', '1.5', '', ' 5', '1e3', '9999999999999999999'] as $value) {
+                yield "--{$option}={$value}" => [$option, $value];
+            }
+        }
     }
 
     /**
@@ -531,19 +576,6 @@ final class DeduplicateCommandTest
 
         Assert::string($this->display($this->run(['--apply' => true, '--max-bytes' => '2'])))
             ->contains('skipping a: 5 bytes is over --max-bytes');
-    }
-
-    /**
-     * A nonsense limit floors at one rather than at zero: `--limit=0` doing
-     * nothing looks exactly like "there was nothing to migrate".
-     */
-    public function anImpossibleLimitStillMigratesOneRow(): void
-    {
-        $this->store('a', 'hello');
-
-        $this->run(['--apply' => true, '--limit' => '0']);
-
-        Assert::same($this->repository->find('a')?->relativePath, $this->blobFor('common', 'hello')->relativePath());
     }
 
     /**
@@ -870,6 +902,7 @@ final class DeduplicateCommandTest
         ?ContentAddressedKeyGeneratorInterface $keys = null,
         ?ExtensionMap $extensions = null,
         ?FileScopeProviderInterface $scopes = null,
+        ?DedupSettings $settings = null,
     ): CommandTester {
         $tester = new CommandTester(new DeduplicateCommand(
             stores: $stores ?? new StoreRegistry([$this->store]),
@@ -880,6 +913,7 @@ final class DeduplicateCommandTest
             scopes: $scopes,
             keys: $keys,
             extensions: $extensions,
+            settings: $settings ?? new DedupSettings(),
         ));
         $tester->execute($arguments);
 
@@ -932,40 +966,6 @@ final class DeduplicateCommandTest
     }
 
     /**
-     * `(int) '100MB'` is 0, and 0 means "no limit" here — so a mistyped size
-     * silently removed the cap and made the command reread every
-     * multi-gigabyte object twice, which is the opposite of what the option
-     * asks for.
-     */
-    public function aNonNumericMaxBytesIsRefusedRatherThanReadAsZero(): void
-    {
-        $this->store('a', 'hello');
-
-        $tester = $this->run(['--apply' => true, '--max-bytes' => '100MB']);
-
-        Assert::same($tester->getStatusCode(), Command::FAILURE);
-        Assert::string($this->display($tester))
-            ->contains('must be a non-negative whole number of bytes');
-        Assert::null($this->repository->find('a')?->contentHash, 'and nothing was migrated');
-    }
-
-    /**
-     * The same refusal, anchored at the front. `'100MB'` is caught by the tail
-     * anchor alone, so it cannot tell whether the pattern still starts at the
-     * beginning of the string — and an unanchored one accepts `'x100'` as 100,
-     * which is a typo silently becoming a cap.
-     */
-    public function aMaxBytesWithLeadingJunkIsRefusedToo(): void
-    {
-        $this->store('a', 'hello');
-
-        $tester = $this->run(['--apply' => true, '--max-bytes' => 'x100']);
-
-        Assert::same($tester->getStatusCode(), Command::FAILURE);
-        Assert::null($this->repository->find('a')?->contentHash, 'and nothing was migrated');
-    }
-
-    /**
      * `files()` is a generator and the mapper throws mid-iteration, so one
      * hand-edited row aborted the whole run before the summary and before the
      * cursor was printed — leaving no counts and no way to resume.
@@ -1000,23 +1000,13 @@ final class DeduplicateCommandTest
         return (string) preg_replace('/[\\s!\\[\\]]+/u', ' ', $text);
     }
 
-    public function theMaxBytesRefusalExplainsWhyZeroIsNotAnAnswer(): void
-    {
-        $this->store('a', 'hello');
-
-        Assert::string($this->display($this->run(['--max-bytes' => '100MB'])))->contains(
-            'The --max-bytes value must be a non-negative whole number of bytes. `100MB` is not one, and '
-            . 'reading it as zero would silently lift the limit rather than apply it.',
-        );
-    }
-
     public function theScopeRefusalExplainsWhichValueToUse(): void
     {
         Assert::string($this->display($this->run(['--scope' => 'per-user'])))->contains(
             'Unknown scope "per-user". Use one of: '
             . implode(', ', array_column(DedupScope::cases(), 'value'))
-            . '. It must be the same value the application passes to DeduplicatingStorageFactory::create(), '
-            . 'or migrated rows land on keys future uploads never join.',
+            . '. It must be the scope the running storage uses — the deduplication.scope parameter, which is '
+            . 'the default here — or migrated rows land on keys future uploads never join.',
         );
     }
 
@@ -1134,6 +1124,88 @@ final class DeduplicateCommandTest
             . '`filestorage:gc --apply` sweeps it',
         );
         Assert::string($display)->contains('Last id: a — resume with --after=a');
+    }
+
+    /**
+     * The tenant segment of a content key changed from 16 hex characters of
+     * xxh128 to 32 of SHA-256, so a store deduplicated before the change holds
+     * its blobs at keys no new upload computes. Running the command again is
+     * the migration: each row moves to the new key, the blob it left is
+     * scheduled — not deleted: readers may still hold its path — and a second
+     * run finds everything where it belongs.
+     */
+    public function rowsAtAnOldTenantKeyConvergeOnTheNewOneAndLeaveTheOldBlobScheduled(): void
+    {
+        $scope = new FixedScope('tenant-a');
+        $repository = new DbRepository($this->database->db, scopes: $scope);
+        $ledger = new DbBlobLedger($this->database->db, $repository, new StaticClock($this->at('00:00')));
+        $hash = hash('sha256', 'hello');
+        $keys = new Sha256KeyGenerator();
+        // the key as 0.4 built it
+        $old = BlobId::create(
+            'upload',
+            $keys->generate('sha/' . substr(hash('xxh128', 'tenant-a'), 0, 16) . '/common', $hash),
+        );
+        $new = BlobId::create('upload', $keys->generate(DedupScope::TenantGroup->keyFor('common', 'tenant-a'), $hash));
+        Assert::true($old->relativePath() !== $new->relativePath());
+
+        foreach (['a', 'b'] as $id) {
+            $reservation = $ledger->reserve($old, $hash, 5, $this->at('00:10'));
+            $this->store->putIfAbsent(
+                Upload::fromStream($this->factory->createStream('hello'), 'a.txt', $this->factory),
+                new StoredObjectId($old->relativePath()),
+            );
+            $ledger->commit($reservation, File::create(
+                id: $id,
+                storeName: 'upload',
+                groupName: 'common',
+                relativePath: $old->relativePath(),
+                originalName: 'a.txt',
+                size: 5,
+                createdAt: $this->at('00:00'),
+                contentHash: $hash,
+            ), $this->at('01:00'));
+        }
+        Assert::same($ledger->find($old)?->referenceCount, 2);
+
+        $run = fn(): CommandTester => $this->run(['--apply' => true], ledger: $ledger, scopes: $scope);
+        $first = $run();
+
+        Assert::same($first->getStatusCode(), Command::SUCCESS);
+        Assert::string($this->display($first))->contains('Migrated 2 of 2 rows; 0 already shared, 0 skipped, 0 failed.');
+        foreach (['a', 'b'] as $id) {
+            Assert::same($repository->find($id)?->relativePath, $new->relativePath());
+        }
+        Assert::same($ledger->find($new)?->state, BlobState::Active);
+        Assert::same($ledger->find($new)?->referenceCount, 2);
+        Assert::same($this->store->bytesAt($new->relativePath()), 'hello');
+
+        // the old blob lost its last reference with the second row: scheduled
+        // for the end of the grace period, its bytes untouched until then
+        $left = $ledger->find($old);
+        Assert::same($left?->state, BlobState::PendingDelete);
+        Assert::same($left?->referenceCount, 0);
+        Assert::same($left?->deleteAfter?->format('H:i'), '02:00');
+        Assert::same($this->store->bytesAt($old->relativePath()), 'hello');
+
+        Assert::string($this->display($run()))
+            ->contains('Migrated 0 of 2 rows; 2 already shared, 0 skipped, 0 failed.');
+    }
+
+    /**
+     * The row records the type detected when the file was added, and a store
+     * that keeps one with the object (an S3 `Content-Type`) gets it from
+     * there — the object moves, its type must not turn into a guess.
+     */
+    public function theRowsMediaTypeIsHandedToTheStore(): void
+    {
+        $this->store('a', 'hello', mimeType: 'image/png');
+        $this->store('b', 'other');
+
+        $this->run(['--apply' => true]);
+
+        Assert::same($this->store->mediaTypeGivenFor($this->blobFor('common', 'hello')->relativePath()), 'image/png');
+        Assert::null($this->store->mediaTypeGivenFor($this->blobFor('common', 'other')->relativePath()));
     }
 
     /**

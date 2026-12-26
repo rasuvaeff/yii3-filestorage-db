@@ -74,15 +74,18 @@ final class LedgerBatchLookupTest
         $this->ledger->commit(
             $this->ledger->reserve($active, SqliteDatabase::HASH, 12, $this->at('00:10')),
             SqliteDatabase::file('a'),
+            SqliteDatabase::graceEnd(),
         );
         $this->ledger->commit(
             $this->ledger->reserve($active, SqliteDatabase::HASH, 12, $this->at('00:10')),
             SqliteDatabase::file('b'),
+            SqliteDatabase::graceEnd(),
         );
         $this->ledger->reserve($active, SqliteDatabase::HASH, 12, $this->at('00:10'));
         $this->ledger->commit(
             $this->ledger->reserve($pending, SqliteDatabase::OTHER_HASH, 34, $this->at('00:10')),
             SqliteDatabase::file('c', relativePath: $pending->relativePath()),
+            SqliteDatabase::graceEnd(),
         );
         $this->ledger->releaseFile('c', $this->at('01:00'));
         $this->ledger->reserve($writing, SqliteDatabase::HASH, 5, $this->at('00:10'));

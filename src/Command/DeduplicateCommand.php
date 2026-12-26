@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Rasuvaeff\Yii3FilestorageDb\Command;
 
-use DateInterval;
 use Override;
 use Psr\Clock\ClockInterface;
 use Psr\Http\Message\StreamFactoryInterface;
@@ -24,10 +23,11 @@ use Rasuvaeff\Yii3Filestorage\Upload;
 use Rasuvaeff\Yii3FilestorageDb\ContentKeyCheck;
 use Rasuvaeff\Yii3FilestorageDb\DbRepository;
 use Rasuvaeff\Yii3FilestorageDb\DedupScope;
+use Rasuvaeff\Yii3FilestorageDb\DedupSettings;
 use Rasuvaeff\Yii3FilestorageDb\Exception\InvalidFileRowException;
-use Rasuvaeff\Yii3FilestorageDb\PositiveInterval;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Exception\InvalidOptionException;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
@@ -72,6 +72,12 @@ final class DeduplicateCommand extends Command
 {
     private const int CHUNK = 262_144;
 
+    /**
+     * Built by the container. The command's name, options and exit codes are
+     * the contract; what it is built from is not.
+     *
+     * @internal
+     */
     public function __construct(
         private readonly StoreRegistry $stores,
         private readonly DbRepository $repository,
@@ -80,12 +86,9 @@ final class DeduplicateCommand extends Command
         private readonly ClockInterface $clock,
         private readonly ?FileScopeProviderInterface $scopes = null,
         private readonly ?ContentAddressedKeyGeneratorInterface $keys = null,
-        private readonly DateInterval $reservationTtl = new DateInterval('PT15M'),
-        private readonly DateInterval $deleteGracePeriod = new DateInterval('PT1H'),
         private readonly ?ExtensionMap $extensions = null,
+        private readonly DedupSettings $settings = new DedupSettings(),
     ) {
-        PositiveInterval::require($reservationTtl, 'reservationTtl');
-        PositiveInterval::require($deleteGracePeriod, 'deleteGracePeriod');
         parent::__construct();
     }
 
@@ -98,18 +101,24 @@ final class DeduplicateCommand extends Command
                 'scope',
                 null,
                 InputOption::VALUE_REQUIRED,
-                'Sharing boundary: tenant-group, tenant or global. Must match the running configuration',
-                DedupScope::TenantGroup->value,
+                'Sharing boundary: tenant-group, tenant or global. Default: the deduplication.scope parameter, '
+                . 'which is what the running storage uses',
             )
             ->addOption('store', null, InputOption::VALUE_REQUIRED, 'Store to migrate within')
             ->addOption('after', null, InputOption::VALUE_REQUIRED, 'Resume after this file id')
-            ->addOption('limit', null, InputOption::VALUE_REQUIRED, 'Stop after this many rows', '1000')
+            ->addOption(
+                'limit',
+                null,
+                InputOption::VALUE_REQUIRED,
+                'Stop after this many rows: a positive whole number',
+                '1000',
+            )
             ->addOption(
                 'max-bytes',
                 null,
                 InputOption::VALUE_REQUIRED,
-                'Rows larger than this keep their unique object, as a live add would',
-                '104857600',
+                'Rows larger than this keep their unique object, as a live add would: a positive whole number. '
+                . 'Default: the deduplication.maxBytes parameter',
             );
     }
 
@@ -120,24 +129,18 @@ final class DeduplicateCommand extends Command
         $options = $input->getOptions();
 
         $apply = (bool) ($input->getOptions()['apply'] ?? false);
-        $limit = max(1, (int) $input->getOption('limit'));
-        $maxBytes = $this->maxBytesOption($options);
-        if ($maxBytes === null) {
-            $io->error(
-                'The --max-bytes value must be a non-negative whole number of bytes. `100MB` is not one, and '
-                . 'reading it as zero would silently lift the limit rather than apply it.',
-            );
+        $limit = $this->positiveOption($options, 'limit') ?? 1;
+        // left out, the cap is the configured one — which may be none at all
+        $maxBytes = $this->positiveOption($options, 'max-bytes') ?? $this->settings->maxBytes;
 
-            return Command::FAILURE;
-        }
-
-        $scopeName = $this->stringOption($options, 'scope') ?? '';
-        $scope = DedupScope::tryFrom($scopeName);
+        $scopeName = $this->stringOption($options, 'scope');
+        $scope = $scopeName === null ? $this->settings->scope : DedupScope::tryFrom($scopeName);
         if ($scope === null) {
             $io->error(sprintf(
-                'Unknown scope "%s". Use one of: %s. It must be the same value the application passes to '
-                    . 'DeduplicatingStorageFactory::create(), or migrated rows land on keys future uploads never join.',
-                $scopeName,
+                'Unknown scope "%s". Use one of: %s. It must be the scope the running storage uses — the '
+                    . 'deduplication.scope parameter, which is the default here — or migrated rows land on keys '
+                    . 'future uploads never join.',
+                (string) $scopeName,
                 implode(', ', array_column(DedupScope::cases(), 'value')),
             ));
 
@@ -208,7 +211,8 @@ final class DeduplicateCommand extends Command
     }
 
     /**
-     * @param int<0, max> $maxBytes
+     * @param int<1, max> $limit
+     * @param int<1, max>|null $maxBytes Null is no cap.
      * @param non-empty-string|null $after
      */
     private function migrate(
@@ -217,7 +221,7 @@ final class DeduplicateCommand extends Command
         DedupScope $scope,
         bool $apply,
         int $limit,
-        int $maxBytes,
+        ?int $maxBytes,
         ?string $after,
     ): int {
         $seen = 0;
@@ -323,21 +327,21 @@ final class DeduplicateCommand extends Command
     }
 
     /**
-     * @param int<0, max> $maxBytes
+     * @param int<1, max>|null $maxBytes
      */
     private function migrateOne(
         SymfonyStyle $io,
         ContentAddressableStoreInterface $store,
         DedupScope $scope,
         bool $apply,
-        int $maxBytes,
+        ?int $maxBytes,
         File $file,
     ): Outcome {
         if ($file->storeName !== $store->name()) {
             return Outcome::Skipped;
         }
 
-        if ($maxBytes > 0 && $file->size > $maxBytes) {
+        if ($maxBytes !== null && $file->size > $maxBytes) {
             // Exactly what a live add does above its own cap: keep the unique
             // object rather than read a multi-gigabyte body twice.
             $io->text(sprintf('  skipping %s: %d bytes is over --max-bytes', $file->id, $file->size));
@@ -371,7 +375,7 @@ final class DeduplicateCommand extends Command
         // regardless of the cap, which is the one thing the option exists to
         // prevent. Cheap here: the read has happened, but the second one — the
         // upload — has not.
-        if ($maxBytes > 0 && $size > $maxBytes) {
+        if ($maxBytes !== null && $size > $maxBytes) {
             $io->text(sprintf(
                 '  skipping %s: %d bytes counted is over --max-bytes, though the row said %d',
                 $file->id,
@@ -412,8 +416,9 @@ final class DeduplicateCommand extends Command
 
     /**
      * @param non-empty-string $hash
-     * @param int<0, max> $maxBytes Passed on, so the store refuses an oversized
-     *        object rather than trusting a caller that already checked.
+     * @param int<1, max>|null $maxBytes Passed on, so the store refuses an
+     *        oversized object rather than trusting a caller that already
+     *        checked. Null is no cap.
      * @param int<0, max> $size Counted while hashing, not read off the row.
      *        The two disagree exactly when `verify --deep` would have something
      *        to report, and a ledger row pairing the real hash with a stale size
@@ -426,13 +431,13 @@ final class DeduplicateCommand extends Command
         BlobId $blob,
         string $hash,
         int $size,
-        int $maxBytes,
+        ?int $maxBytes,
     ): Outcome {
         $reservation = $this->ledger->reserve(
             blob: $blob,
             contentHash: $hash,
             size: $size,
-            expiresAt: $this->clock->now()->add($this->reservationTtl),
+            expiresAt: $this->clock->now()->add($this->settings->reservationTtl),
         );
 
         try {
@@ -447,7 +452,9 @@ final class DeduplicateCommand extends Command
             $result = $store->putIfAbsent(
                 Upload::fromStream($stream, $file->originalName, $this->streams),
                 new StoredObjectId($blob->relativePath()),
-                $maxBytes,
+                // what the row records is what was detected when it was added
+                $file->mimeType,
+                $maxBytes ?? 0,
             );
 
             // Same id, same group, same metadata: this is the same file, at a
@@ -470,14 +477,14 @@ final class DeduplicateCommand extends Command
                 contentHash: $hash,
                 metadata: $file->metadata,
                 updatedAt: $this->clock->now(),
-            ));
+            ), $this->clock->now()->add($this->settings->deleteGracePeriod));
         } catch (Throwable $e) {
             $io->text(sprintf('  failed %s: %s', $file->id, $e->getMessage()));
 
             try {
                 // Scheduling, never deleting: the bytes at this content key may
                 // belong to a writer that committed a microsecond ago.
-                $this->ledger->release($reservation, $this->clock->now()->add($this->deleteGracePeriod));
+                $this->ledger->release($reservation, $this->clock->now()->add($this->settings->deleteGracePeriod));
             } catch (Throwable $releaseFailure) {
                 // A database outage is a likely cause of the original failure,
                 // and the same outage makes the release fail — so letting this
@@ -537,25 +544,30 @@ final class DeduplicateCommand extends Command
     }
 
     /**
+     * One meaning for a bounding option, the one core's commands have: a
+     * positive whole number. Zero and anything else are refused rather than
+     * clamped — `--max-bytes=0` used to lift the cap, `--limit=0` meant one
+     * row, and `100MB` read as a number was zero.
+     *
      * @param array<array-key, mixed> $options
      *
-     * @return int<0, max>|null Null when the value is not a number at all.
+     * @return int<1, max>|null Null when the option was left out.
+     *
+     * @throws InvalidOptionException
      */
-    private function maxBytesOption(array $options): ?int
+    private function positiveOption(array $options, string $name): ?int
     {
-        $value = $options['max-bytes'] ?? null;
-        if ($value === null) {
-            return 0;
-        }
-
-        // Not a cast: `(int) '100MB'` is 0, and 0 means "no limit" here — so a
-        // mistyped size silently removed the cap and made the command reread
-        // every multi-gigabyte object twice.
-        if (!\is_string($value) || preg_match('/^\d+\z/', $value) !== 1) {
+        if (!isset($options[$name])) {
             return null;
         }
 
-        return max(0, (int) $value);
+        $given = \is_scalar($options[$name]) ? (string) $options[$name] : get_debug_type($options[$name]);
+        $number = \is_scalar($options[$name]) && preg_match('/^[0-9]{1,18}\z/', $given) === 1 ? (int) $given : 0;
+        if ($number < 1) {
+            throw new InvalidOptionException(sprintf('--%s must be a positive whole number, got "%s"', $name, $given));
+        }
+
+        return $number;
     }
 
     /**

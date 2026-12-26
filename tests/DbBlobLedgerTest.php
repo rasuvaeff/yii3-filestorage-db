@@ -88,7 +88,7 @@ final class DbBlobLedgerTest
 
     public function commitInsertsTheFileRowAndTurnsTheReservationIntoAReference(): void
     {
-        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'));
+        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
 
         $record = $this->ledger->find($this->blob());
         Assert::same($record?->state, BlobState::Active);
@@ -104,7 +104,7 @@ final class DbBlobLedgerTest
 
         Expect::exception(LedgerException::class)->withMessageContaining('Unknown reservation');
 
-        $this->ledger->commit($this->forgedReservation(), SqliteDatabase::file('a'));
+        $this->ledger->commit($this->forgedReservation(), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
     }
 
     /**
@@ -117,7 +117,7 @@ final class DbBlobLedgerTest
         $this->reserve();
 
         try {
-            $this->ledger->commit($this->forgedReservation(), SqliteDatabase::file('a'));
+            $this->ledger->commit($this->forgedReservation(), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
         } catch (LedgerException) {
             // asserted in its own test
         }
@@ -131,7 +131,7 @@ final class DbBlobLedgerTest
 
         Expect::exception(LedgerException::class)->withMessageContaining('does not point at blob');
 
-        $this->ledger->commit($reservation, SqliteDatabase::file('a', relativePath: 'elsewhere/original'));
+        $this->ledger->commit($reservation, SqliteDatabase::file('a', relativePath: 'elsewhere/original'), SqliteDatabase::graceEnd());
     }
 
     public function commitRejectsAFileStoredInAnotherStore(): void
@@ -140,7 +140,7 @@ final class DbBlobLedgerTest
 
         Expect::exception(LedgerException::class)->withMessageContaining('does not point at blob');
 
-        $this->ledger->commit($reservation, SqliteDatabase::file('a', storeName: 'archive'));
+        $this->ledger->commit($reservation, SqliteDatabase::file('a', storeName: 'archive'), SqliteDatabase::graceEnd());
     }
 
     public function reserveRejectsContentThatDisagreesWithTheStoredBlob(): void
@@ -222,7 +222,7 @@ final class DbBlobLedgerTest
      */
     public function revivingABlobThatStillHasReferencesReturnsItToActive(): void
     {
-        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'));
+        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
 
         $this->reserve();
 
@@ -234,7 +234,7 @@ final class DbBlobLedgerTest
 
     public function releaseFileDropsTheRowAndSchedulesTheBlob(): void
     {
-        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'));
+        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
 
         Assert::true($this->ledger->releaseFile('a', $this->at('01:00')));
 
@@ -246,8 +246,8 @@ final class DbBlobLedgerTest
 
     public function releaseFileKeepsABlobOtherFilesStillReference(): void
     {
-        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'));
-        $this->ledger->commit($this->reserve(), SqliteDatabase::file('b'));
+        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
+        $this->ledger->commit($this->reserve(), SqliteDatabase::file('b'), SqliteDatabase::graceEnd());
 
         Assert::true($this->ledger->releaseFile('a', $this->at('01:00')));
 
@@ -283,7 +283,7 @@ final class DbBlobLedgerTest
             repository: $scoped,
             clock: new StaticClock($this->at('00:00')),
         );
-        $ledger->commit($this->reserveWith($ledger), SqliteDatabase::file('a'));
+        $ledger->commit($this->reserveWith($ledger), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
 
         $scope->switchTo('tenant-b');
 
@@ -340,7 +340,7 @@ final class DbBlobLedgerTest
      */
     public function aSweepDoesNotScheduleAReferencedBlob(): void
     {
-        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'));
+        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
         $this->reserve();
 
         $this->ledger->expireReservations($this->at('00:30'), $this->at('01:00'));
@@ -501,22 +501,24 @@ final class DbBlobLedgerTest
      */
     public function repointingACommittedRowSchedulesTheBlobItLeft(): void
     {
-        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'));
-        $this->ledger->commit($this->reserveOther(), $this->fileOnOtherBlob('a'));
+        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
+        // the grace period end is the caller's: the ledger has none of its own
+        $this->ledger->commit($this->reserveOther(), $this->fileOnOtherBlob('a'), $this->at('05:30'));
 
         $left = $this->ledger->find($this->blob());
         Assert::same($left?->state, BlobState::PendingDelete);
         Assert::same($left?->referenceCount, 0);
-        Assert::same($left?->deleteAfter?->format('H:i'), '01:00');
+        Assert::same($left?->deleteAfter?->format('H:i'), '05:30');
         Assert::same($this->ledger->find($this->otherBlob())?->state, BlobState::Active);
-        Assert::true($this->ledger->claimForDeletion($this->at('01:00'), $this->at('01:05')) instanceof BlobLease);
+        Assert::null($this->ledger->claimForDeletion($this->at('05:29'), $this->at('05:35')));
+        Assert::true($this->ledger->claimForDeletion($this->at('05:30'), $this->at('05:35')) instanceof BlobLease);
     }
 
     public function repointingLeavesABlobOtherRowsStillReferenceActive(): void
     {
-        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'));
-        $this->ledger->commit($this->reserve(), SqliteDatabase::file('b'));
-        $this->ledger->commit($this->reserveOther(), $this->fileOnOtherBlob('a'));
+        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
+        $this->ledger->commit($this->reserve(), SqliteDatabase::file('b'), SqliteDatabase::graceEnd());
+        $this->ledger->commit($this->reserveOther(), $this->fileOnOtherBlob('a'), SqliteDatabase::graceEnd());
 
         Assert::same($this->ledger->find($this->blob())?->state, BlobState::Active);
         Assert::same($this->ledger->find($this->blob())?->referenceCount, 1);
@@ -524,8 +526,8 @@ final class DbBlobLedgerTest
 
     public function recommittingARowToTheSameBlobDoesNotScheduleIt(): void
     {
-        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'));
-        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'));
+        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
+        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
 
         Assert::same($this->ledger->find($this->blob())?->state, BlobState::Active);
         Assert::null($this->ledger->find($this->blob())?->deleteAfter);
@@ -552,7 +554,7 @@ final class DbBlobLedgerTest
         Assert::false($this->ledger->completeDeletion($lease ?? $this->forgedLease()), 'the stale lease must not delete');
         Assert::false($this->ledger->abandonDeletion($lease ?? $this->forgedLease(), $this->at('02:00')));
 
-        $later->commit($reservation, SqliteDatabase::file('a'));
+        $later->commit($reservation, SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
         Assert::same($later->find($this->blob())?->state, BlobState::Active);
     }
 
@@ -573,7 +575,7 @@ final class DbBlobLedgerTest
         )->execute();
 
         try {
-            $this->ledger->commit($reservation, SqliteDatabase::file('a'));
+            $this->ledger->commit($reservation, SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
             Assert::fail('Expected LedgerException');
         } catch (LedgerException $e) {
             Assert::string($e->getMessage())->contains('is being deleted');
@@ -593,38 +595,6 @@ final class DbBlobLedgerTest
     {
         yield 'zero' => ['PT0S'];
         yield 'zero days' => ['P0D'];
-    }
-
-    /**
-     * A zero grace period makes "scheduled" and "collectable" the same
-     * instant, and the join ↔ claim race above stops being theoretical.
-     */
-    #[DataProvider('nonPositiveIntervalProvider')]
-    public function aGracePeriodThatIsNotPositiveIsRefused(string $interval): void
-    {
-        Expect::exception(\InvalidArgumentException::class)->withMessageContaining('deleteGracePeriod');
-
-        new DbBlobLedger(
-            db: $this->database->db,
-            repository: $this->repository,
-            clock: new StaticClock($this->at('00:00')),
-            deleteGracePeriod: new \DateInterval($interval),
-        );
-    }
-
-    public function anInvertedGracePeriodIsRefused(): void
-    {
-        $interval = new \DateInterval('PT1H');
-        $interval->invert = 1;
-
-        Expect::exception(\InvalidArgumentException::class)->withMessageContaining('deleteGracePeriod');
-
-        new DbBlobLedger(
-            db: $this->database->db,
-            repository: $this->repository,
-            clock: new StaticClock($this->at('00:00')),
-            deleteGracePeriod: $interval,
-        );
     }
 
     /**
@@ -701,7 +671,7 @@ final class DbBlobLedgerTest
      */
     public function anotherBlobsReferencesAndClaimsDoNotBlockCollection(): void
     {
-        $this->ledger->commit($this->reserveOther(), $this->fileOnOtherBlob('other'));
+        $this->ledger->commit($this->reserveOther(), $this->fileOnOtherBlob('other'), SqliteDatabase::graceEnd());
         $this->reserveOther();
 
         $this->ledger->release($this->reserve(), $this->at('01:00'));
@@ -770,12 +740,12 @@ final class DbBlobLedgerTest
         $theirs = $this->reserve();
         $elsewhere = $this->reserveOther();
 
-        $this->ledger->commit($mine, SqliteDatabase::file('a'));
+        $this->ledger->commit($mine, SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
 
         Assert::same($this->ledger->find($this->blob())?->reservationCount, 1);
         Assert::same($this->ledger->find($this->otherBlob())?->reservationCount, 1);
         // the survivors are still usable, which is what "not consumed" means
-        $this->ledger->commit($theirs, SqliteDatabase::file('b'));
+        $this->ledger->commit($theirs, SqliteDatabase::file('b'), SqliteDatabase::graceEnd());
         Assert::same($this->ledger->find($this->blob())?->referenceCount, 2);
         Assert::same($elsewhere->blob->key(), $this->otherBlob()->key());
     }
@@ -784,7 +754,7 @@ final class DbBlobLedgerTest
     {
         $this->reserveOther();
 
-        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'));
+        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
 
         Assert::same($this->ledger->find($this->otherBlob())?->state, BlobState::Writing);
     }
@@ -824,9 +794,9 @@ final class DbBlobLedgerTest
      */
     public function findManyAnswersWhatFindAnswersForEachBlob(): void
     {
-        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'));
+        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
         $this->reserve();
-        $this->ledger->commit($this->reserveOther(), $this->fileOnOtherBlob('b'));
+        $this->ledger->commit($this->reserveOther(), $this->fileOnOtherBlob('b'), SqliteDatabase::graceEnd());
         $this->ledger->releaseFile('b', $this->at('01:00'));
         $writing = BlobId::create('upload', 'sha/aa/bb/original');
         $this->ledger->reserve($writing, SqliteDatabase::HASH, 5, $this->at('00:10'));
@@ -847,14 +817,14 @@ final class DbBlobLedgerTest
     /**
      * The point of the capability: one query per page of blobs — rows and
      * both counts together — instead of three per blob; none at all for an
-     * empty page. A page longer than {@see DbBlobLedger::FIND_MANY_CHUNK}
-     * blobs is split, so no driver meets an unbounded `IN` list.
+     * empty page. A page longer than 500 blobs is split, so no driver meets
+     * an unbounded `IN` list.
      */
     public function findManyIsOneQueryPerChunk(): void
     {
         $connection = new InterceptingConnection($this->database->db);
         $ledger = $this->ledgerOver($connection);
-        $ledger->commit($this->reserveWith($ledger), SqliteDatabase::file('a'));
+        $ledger->commit($this->reserveWith($ledger), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
         $queries = 0;
         $connection->onCreateCommand = static function (?string $sql, \Closure $proceed) use (&$queries): mixed {
             ++$queries;
@@ -871,7 +841,8 @@ final class DbBlobLedgerTest
         $queries = 0;
         $page = array_map(
             static fn(int $i): BlobId => BlobId::create('upload', "sha/{$i}/original"),
-            range(1, DbBlobLedger::FIND_MANY_CHUNK * 2 + 1),
+            // two full statements and one more: the chunk is 500 blobs
+            range(1, 1001),
         );
         Assert::equals($ledger->findMany([$this->blob(), ...$page]), [$this->blob()->key() => $ledger->find($this->blob())]);
         Assert::same($queries, 3 + 3);
@@ -932,7 +903,7 @@ final class DbBlobLedgerTest
         $ledger = $this->ledgerOver($connection);
         $connection->driverName = 'mysql';
 
-        $ledger->commit($this->reserveWith($ledger), SqliteDatabase::file('a'));
+        $ledger->commit($this->reserveWith($ledger), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
         $ledger->release($this->reserveWith($ledger), $this->at('01:00'));
         $ledger->releaseFile('a', $this->at('01:00'));
         $ledger->expireReservations($this->at('00:00'), $this->at('01:00'));
@@ -1049,7 +1020,7 @@ final class DbBlobLedgerTest
         };
 
         try {
-            $this->ledgerOver($connection)->commit($reservation, SqliteDatabase::file('a'));
+            $this->ledgerOver($connection)->commit($reservation, SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
             Assert::fail('Expected LedgerException');
         } catch (LedgerException $e) {
             Assert::same(
@@ -1218,7 +1189,7 @@ final class DbBlobLedgerTest
      */
     public function findManyAnswersPastAnUnknownBlob(): void
     {
-        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'));
+        $this->ledger->commit($this->reserve(), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
         $unknown = BlobId::create('upload', 'sha/ff/ff/original');
 
         $records = $this->ledger->findMany([$unknown, $this->blob()]);
@@ -1263,7 +1234,7 @@ final class DbBlobLedgerTest
         )->execute();
 
         try {
-            $this->ledger->commit($reservation, SqliteDatabase::file('a'));
+            $this->ledger->commit($reservation, SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
             Assert::fail('Expected LedgerException');
         } catch (LedgerException $e) {
             Assert::same(
@@ -1296,6 +1267,6 @@ final class DbBlobLedgerTest
 
         Expect::exception(\Yiisoft\Db\Exception\NotSupportedException::class)->withMessageContaining('FOR clause');
 
-        $ledger->commit($reservation, SqliteDatabase::file('a'));
+        $ledger->commit($reservation, SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
     }
 }

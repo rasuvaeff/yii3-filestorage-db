@@ -121,6 +121,15 @@ final readonly class SqliteDatabase
         );
     }
 
+    /**
+     * When a blob that a repointed row left may be collected: an hour after
+     * the clock the tests run on.
+     */
+    public static function graceEnd(): DateTimeImmutable
+    {
+        return new DateTimeImmutable('2026-01-01T01:00:00.000000+00:00');
+    }
+
     public const string HASH = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
     public const string OTHER_HASH = 'da39a3ee5e6b4b0d3255bfef95601890afd80709da39a3ee5e6b4b0d32550000';
 }

@@ -22,6 +22,26 @@ return [
         // storage keep refusing, so a queue worker sharing the console params
         // is not opened up.
         'globalMaintenanceAccess' => false,
+        // The deduplication settings, read by everything that deduplicates:
+        // DeduplicatingStorageFactory (the live path) and
+        // filestorage:deduplicate (existing rows) get the same DedupSettings.
+        // They only matter once the application rebinds StorageInterface to
+        // the factory's product.
+        'deduplication' => [
+            // tenant-group | tenant | global — how widely identical bytes are
+            // shared. `global` discloses content existence across tenants.
+            'scope' => 'tenant-group',
+            // Above this an upload, or an existing object, keeps its unique
+            // path. A positive number of bytes, or null for no limit.
+            'maxBytes' => 104_857_600,
+            // ISO 8601 durations, both strictly positive. reservationTtl: how
+            // long an uncommitted write keeps its blob alive.
+            // deleteGracePeriod: how long an unreferenced blob waits before a
+            // collector may take it — keep core's gc.gracePeriod at least
+            // this long.
+            'reservationTtl' => 'PT15M',
+            'deleteGracePeriod' => 'PT1H',
+        ],
     ],
     'yiisoft/yii-console' => [
         'commands' => [

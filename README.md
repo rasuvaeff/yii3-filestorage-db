@@ -16,19 +16,30 @@ switch off, and the ledger that makes deduplicated bytes safe to delete.
 > Using an AI coding assistant? [llms.txt](llms.txt) contains a compact API reference you can share with the model.
 > Projects using the [llm/skills](https://github.com/roxblnfk/skills) Composer plugin also get this package's agent skill synced into `.agents/skills/` automatically on install.
 
-**Status: `0.x`.** The API may still change while the Flysystem and web
-packages are built against it.
-
 ## Requirements
 
 - PHP 8.3+
 - `ext-json`
-- `rasuvaeff/yii3-filestorage` ^0.10
-- `yiisoft/db` ^2.0 (plus a driver: `yiisoft/db-sqlite`, `-mysql`, `-pgsql`, …)
+- `rasuvaeff/yii3-filestorage` ^0.11
+- `yiisoft/db` ^2.0 and the driver of one of the supported databases
 - `symfony/console` ^6.4 || ^7.0 || ^8.0, `psr/http-factory` ^1.0 and
   `psr/http-message` ^2.0 — for `filestorage:deduplicate`, which reads objects
   back through the store
 - `yiisoft/db-migration` ^2.1 — **not** `^2.0`, see [Migrations](#migrations)
+
+Supported databases — a closed list, the engines the integration suite runs on
+every build:
+
+| Database | Minimum | Driver | Why that minimum |
+|---|---|---|---|
+| SQLite | 3 | `yiisoft/db-sqlite` | — |
+| MySQL | 8.0.17 | `yiisoft/db-mysql` | `utf8mb4_0900_bin`, the NO PAD binary collation the tenant column needs; the migration refuses an older server |
+| MariaDB | 10.4 | `yiisoft/db-mysql` | The driver's own minimum; `utf8mb4_nopad_bin` and the `DYNAMIC` row format default are older (10.2.2) |
+| PostgreSQL | 9 (the driver's minimum) | `yiisoft/db-pgsql` | — |
+
+CI runs MySQL 8.4, MariaDB 11.8 and PostgreSQL 17. Other `yiisoft/db` drivers
+(Oracle, SQL Server) are not supported: the ledger's guards, the exact
+comparisons and the migrations are written and tested for these four.
 
 ## Installation
 
@@ -114,6 +125,12 @@ return [
         'blobReservationTable' => 'filestorage_blob_reservation',
         'tablePrefix' => '',
         'globalMaintenanceAccess' => false,
+        'deduplication' => [
+            'scope' => 'tenant-group',       // tenant-group | tenant | global
+            'maxBytes' => 104_857_600,       // a positive number of bytes, or null for no limit
+            'reservationTtl' => 'PT15M',     // ISO 8601, positive
+            'deleteGracePeriod' => 'PT1H',   // ISO 8601, positive
+        ],
     ],
 ];
 ```
@@ -122,7 +139,9 @@ The prefix is prepended to all three. Names are validated by typed value
 objects — `FileTableName`, `BlobTableName`, `BlobReservationTableName` — which
 the migrations resolve from the container, so the schema and the queries cannot
 disagree about a name. `globalMaintenanceAccess` is the maintenance opt-in
-described under [Tenant scoping](#tenant-scoping).
+described under [Tenant scoping](#tenant-scoping). `deduplication` is the one
+source of the deduplication settings, read by the live path and by
+`filestorage:deduplicate` alike — see [Turning it on](#turning-it-on).
 
 ## Tenant scoping
 
@@ -189,6 +208,14 @@ still gets `MissingScopeException`, not every tenant's rows. Constructing
 `DbRepository(allowGlobalAccess: true)` yourself is the same opt-in, without
 that fence.
 
+> **Under `globalMaintenanceAccess` the DI ids `MaintenanceRepositoryInterface`
+> and `BlobLedgerInterface` see every tenant.** They exist for core's
+> maintenance commands. Application code that runs in a container with the
+> flag on — a console command or a queue job of your own — must inject
+> `DbRepository` and `DbBlobLedger` (or `RepositoryInterface`), which keep
+> refusing a tenant that did not resolve. Injecting one of the two maintenance
+> ids there reads, updates and releases other tenants' files.
+
 **No method skips the predicate for a resolved tenant.** Not for downloads, not
 for maintenance. A signed download has no ambient tenant, which is the point of
 signing it, and the shortcut everyone reaches for — looking up by id with the
@@ -215,8 +242,8 @@ is how that is coordinated; this package is the transactional implementation.
 $blob = BlobId::create('upload', $contentAddressedPath);
 
 $reservation = $ledger->reserve($blob, $sha256, $size, $expiresAt);  // claim the key
-$store->putIfAbsent($upload, $blob->object);                          // publish the bytes
-$ledger->commit($reservation, $file);                                 // row + reference, one transaction
+$store->putIfAbsent($upload, $blob->object, $mediaType);              // publish the bytes
+$ledger->commit($reservation, $file, $deleteAfter);                   // row + reference, one transaction
 ```
 
 On any failure between steps, `release($reservation, $deleteAfter)`. Removal is
@@ -236,7 +263,9 @@ any of them. A `deleting` blob whose lease is still live answers
 the blob back (a collector that died under its lease no longer blocks the
 content until the next `gc`, and its stale `completeDeletion()` is refused).
 `commit()` refuses to activate a blob a collector claimed after the join. A
-row that `commit()` moves to another content key schedules the blob it left.
+row that `commit()` moves to another content key schedules the blob it left,
+for the `$deleteAfter` the caller passes — the ledger has no grace period of
+its own.
 
 The collection pass is `filestorage:gc` (core). Use it; do not write your own.
 If you must, the order is **quarantine → `completeDeletion()` → purge, or
@@ -286,13 +315,28 @@ use Rasuvaeff\Yii3FilestorageDb\DeduplicatingStorageFactory;
 return [
     StorageInterface::class => static fn (
         DeduplicatingStorageFactory $factory,
-    ): StorageInterface => $factory->create(
-        scope: DedupScope::TenantGroup,
-        dedupMaxBytes: 104_857_600,
-        deleteGracePeriod: new DateInterval('PT1H'),
-    ),
+    ): StorageInterface => $factory->create(),
 ];
 ```
+
+The scope, the size cap and the two delays come from the `deduplication`
+params above — one `DedupSettings` object that `config/di.php` hands to the
+factory and to `filestorage:deduplicate`, so the migration of existing rows
+cannot run with other values than uploads do. `maxBytes` is the size above
+which an upload keeps a unique object (`null`: no limit), `reservationTtl` how
+long an uncommitted write keeps its blob alive, `deleteGracePeriod` how long an
+unreferenced blob waits for the collector — keep core's `gc.gracePeriod` at
+least that long. A value nobody could have meant — a zero delay, a cap of `0`,
+a misspelt key — is an `InvalidConfigException` when the settings are resolved:
+with zero grace "scheduled" and "collectable" are one instant, and a writer
+joining a blob that is losing its last reference races the collector instead
+of being ahead of it.
+
+`create()` takes three optional overrides, each null by default:
+`create(?DedupScope $scope, ?string $storeName, ?string $defaultGroup)` — another
+sharing boundary than the configured one (pass the same to
+`filestorage:deduplicate --scope`), another store than the registry's default,
+another group for an `add()` without one.
 
 That override points `StorageInterface` at a facade the factory *builds*, so the
 factory cannot ask for `StorageInterface` to get the plain one — it would be
@@ -303,23 +347,13 @@ decorator you write yourself.
 
 An `add()` without a group goes where core's own facade would send it:
 `params['rasuvaeff/yii3-filestorage']['defaultGroup']`, which this package's
-wiring hands the factory. Until 0.4.2 the factory ignored it and used `common`,
-so with another default group in core a group-less upload landed in `common`,
-under that group's policy. A `defaultGroup` passed to `create()` still wins; a
-factory you construct yourself takes the group as its own `defaultGroup`
-argument, and falls back to `common` without one.
+wiring hands the factory. A `defaultGroup` passed to `create()` wins; a factory
+you construct yourself takes the group as its own `defaultGroup` argument, and
+falls back to `common` without one.
 
-`reservationTtl` and `deleteGracePeriod` must be positive (`InvalidArgumentException`
-otherwise): with zero grace "scheduled" and "collectable" are one instant, and a
-writer joining a blob that is losing its last reference races the collector
-instead of being ahead of it.
-
-`create()` refuses five configurations that would otherwise lose data quietly,
+`create()` refuses four configurations that would otherwise lose data quietly,
 and says what to do instead: a store that does not implement
-`ContentAddressableStoreInterface`; a `BlobLedgerInterface` that is not this
-package's `DbBlobLedger`, because the guards deduplication rests on are SQL
-predicates inside the statements that act, and an implementation that keeps its
-state anywhere else cannot make the same promise; and a ledger on a different
+`ContentAddressableStoreInterface`; a ledger on a different
 connection than the repository — which makes `commit()` two transactions rather
 than one, so a crash between them leaves a row with no reference or a reference
 with no row; content keys the store's layout cannot delete one by one (core's
@@ -340,7 +374,7 @@ row in between — two simultaneous uploads of one file, or removing a file
 while the same bytes are uploaded. Called inside a transaction you already
 opened, the level cannot be set (`yiisoft/db` sets it only on the outermost
 transaction): there error 1020 surfaces as a `LedgerException` naming the
-cause — an `AddException`/`RemoveException` from `DeduplicatingStorage` — and
+cause — an `AddException`/`FileNotRemovedException` from `DeduplicatingStorage` — and
 you retry your transaction or run it at `READ COMMITTED`. PostgreSQL already
 defaults to `READ COMMITTED`; SQLite is left alone. Writes under
 `READ COMMITTED` need `binlog_format` `ROW` or `MIXED` (the MySQL and MariaDB
@@ -404,7 +438,7 @@ detected when the file was added — so a migrated row lands exactly where a liv
 
 Everything the consumer sees is unchanged. `add()` still returns a `File` with
 its own id, group, description and metadata; two uploads of the same bytes just
-end up pointing at one object. Above `dedupMaxBytes` an upload silently takes
+end up pointing at one object. Above `deduplication.maxBytes` an upload silently takes
 the unique path — the content key *is* the hash, so it cannot be chosen without
 reading the whole body, and that read is not worth an unbounded second pass. It
 stays in the deduplicating store, and `remove()` deletes its bytes, exactly as
@@ -413,14 +447,21 @@ body that declares no length is also stopped at the group's `maxBytes` while it
 is hashed, with the base facade's `UploadSizeException`.
 
 **Links minted outside the tenant's request.** With deduplication on,
-`StorageInterface` resolves to `DeduplicatingStorage`, and it has core's
-`withProxyUrls()` too: `$storage->withProxyUrls($urls->forScope($tenantId))->urlFor($file)`
+`StorageInterface` resolves to `DeduplicatingStorage`, which implements core's
+`ProxyUrlAwareStorageInterface`: `$storage->withProxyUrls($urls->forScope($tenantId))->urlFor($file)`
 (`-web`'s `HmacProxyUrlGenerator::forScope()`) returns the same decorator over a
 base facade minting through the pinned generator — ledger, store and keys
-shared. It delegates to the wrapped facade, so that has to be core's `Storage`
-(what `DeduplicatingStorageFactory` wraps) or another `DeduplicatingStorage`;
-anything else is an `InvalidConfigException` naming the class, not a link
-minted through the unpinned generator.
+shared. It hands the call on to the wrapped facade, so that one has to
+implement `ProxyUrlAwareStorageInterface` too — core's `Storage` does, and so
+can a decorator of your own in between; anything else is an
+`InvalidConfigException` naming the class, not a link minted through the
+unpinned generator.
+
+**What `remove()` throws.** `false` when there was no such file. Core's
+`FileNotRemovedException` when nothing was removed — the release failed, the
+row and its bytes are both still there. `RemoveException` only for the other
+half: the row is gone and the object of a unique-path row could not be deleted,
+an orphan for `filestorage:gc --orphans`.
 
 ### What it does not do
 
@@ -461,10 +502,16 @@ them is `filestorage:deduplicate`, which this package ships:
 | Option | Default | Notes |
 |---|---|---|
 | `--apply` | off | Without it nothing is written |
-| `--scope` | `tenant-group` | **Must match** what the application passes to `create()`. A mismatch lands every migrated row on a key no future upload will ever join |
+| `--scope` | the `deduplication.scope` param | **Must be** the scope the running storage uses, which the default is. Pass it only when the application overrides the scope in `create()`; a mismatch lands every migrated row on a key no future upload will ever join |
 | `--store` | the default store | Must implement `ContentAddressableStoreInterface`, or the command refuses before reading anything |
-| `--after` / `--limit` | — / 1000 | Cursor and batch size. The command prints the last id it reached |
-| `--max-bytes` | 104857600 | Rows above it keep their unique object, exactly as a live `add()` would |
+| `--after` / `--limit` | — / 1000 | Cursor and batch size. The command prints the last id it reached. `--limit` is a positive whole number |
+| `--max-bytes` | the `deduplication.maxBytes` param | Rows above it keep their unique object, exactly as a live `add()` would. A positive whole number; "no limit" is `maxBytes => null` in the params, not an option value |
+
+`--limit` and `--max-bytes` mean what they mean in core's commands: a positive
+whole number. `0`, a negative number and anything that is not a number
+(`100MB`) are refused with `--<option> must be a positive whole number` before
+a row is read — zero used to lift the cap in one and mean "one row" in the
+other.
 
 Per row it reads the object, hashes it, reserves the content key, publishes with
 `putIfAbsent()`, and repoints the row through `commit()` — the same protocol a
@@ -478,9 +525,9 @@ left, so `filestorage:gc` collects it after the grace period.
 A read that returns nothing before the end of the object — a stalled source —
 fails that row (`failed <id>: …`) before anything is reserved: the row keeps its
 object, hash and size, and the run goes on to the summary and the resume
-cursor. Until 0.4.2 the part that had arrived was hashed as the whole object.
-A live `add()` answers the same condition with `AddException`, having written
-nothing.
+cursor. A live `add()` answers the same condition with core's
+`UploadFailedException`, thrown as it is and having written nothing: there the
+body is the client's upload, here it is an object read back from a store.
 
 **The old object is left behind on purpose.** It becomes an orphan the moment
 its row is repointed, and `filestorage:gc --orphans --apply` reclaims it once
@@ -494,8 +541,8 @@ tenant, with the tenant established the way its other CLI jobs establish it. The
 scope in force is printed before any work starts, and a bound provider with no
 tenant is refused — even under the maintenance opt-in, which would page every
 tenant's rows into one pool. With **no** provider bound the command cannot tell
-tenants apart, so it refuses while any row carries a `scope_id`
-(`DbRepository::hasTenantRows()`), unless `--scope=global` pools them on purpose.
+tenants apart, so it refuses while any row carries a `scope_id`, unless
+`--scope=global` pools them on purpose.
 
 **Under tenancy the reclaim step moves.** `filestorage:gc --orphans` refuses
 while a `FileScopeProviderInterface` is bound — a tenant-filtered set of rows
@@ -521,7 +568,15 @@ do {
 } while ($page !== []);
 ```
 
-The cursor keeps the tenant predicate.
+The cursor keeps the tenant predicate. A third argument narrows the walk to
+groups — `files($afterId, 500, ['avatars', 'documents'])` is
+`group_name IN (...)`, compared byte for byte on every engine; `null` is every
+group, and an empty list is no rows at all, answered without a statement.
+
+`DbRepository` also implements core's `BatchRepositoryInterface`:
+`findMany(list<string> $ids): list<File>` reads a list page of files in one
+statement per 500 ids, scoped like `find()` — an id that does not exist and an
+id of another tenant are both simply absent from the answer.
 
 `referencedPaths($storeName, $directories)` is what `filestorage:gc --orphans`
 asks once per listing page: the paths of the store's rows that live in any of
@@ -552,7 +607,9 @@ unknown blobs left out.
 | `metadata` is JSON in a text column | The shape is a flat `array<string, scalar\|null>` and nothing queries inside it, so a native JSON column would buy nothing and cost portability. `LONGTEXT` on MySQL and MariaDB since 0.4.1, like `description`: plain `TEXT` ends at 65,535 bytes there |
 | `save()` is a scoped update falling through to an insert, not an upsert | An upsert matches on the primary key alone, so another tenant's row would be silently taken over. Ids are unguessable, but "unguessable" is not a boundary |
 | A file id is matched byte for byte on every engine | MySQL's and MariaDB's default collations ignore case and accents (MariaDB's also trailing spaces), so `find('ABC')` used to return the row `abc`, `delete('ABC')` removed it and `save()` of `ABC` overwrote it. Every statement that picks a row by id now adds `CAST(id AS BINARY) = :id` beside `id = :id` on the MySQL driver; the plain predicate still resolves through the primary key. The column keeps its collation — `filestorage_attachment.file_id` references it |
-| On MySQL and MariaDB two ids that differ only in case cannot both exist | The primary key still compares by the column's collation. Saving `ABC` while `abc` exists leaves `abc` untouched and fails with `Yiisoft\Db\Exception\IntegrityException` (`add()` wraps it in `AddException`) — the same failure as an id that belongs to another tenant. PostgreSQL and SQLite store both. The bundled id generators produce lowercase UUIDs, so only a custom `IdGeneratorInterface` can run into it |
+| On MySQL and MariaDB two ids that differ only in case cannot both exist | The primary key still compares by the column's collation. Saving `ABC` while `abc` exists leaves `abc` untouched and throws `Exception\FileIdConflictException` (`add()` wraps it in `AddException`) — the same exception as for an id that belongs to another tenant, with the driver's `IntegrityException` as the previous one. PostgreSQL and SQLite store both. The bundled id generators produce lowercase UUIDs, so only a custom `IdGeneratorInterface` can run into it |
+| An id that is taken is `FileIdConflictException`, and only that | `yiisoft/db` raises one `IntegrityException` for every constraint. A duplicate primary key is recognised by what the driver itself reports — MySQL and MariaDB: code 1062 on the key `PRIMARY`; PostgreSQL: SQLSTATE `23505` on a `…_pkey` constraint; SQLite: `UNIQUE constraint failed: <table>.id` — and renamed. Every other integrity violation (a unique index of your own, a NOT NULL column) and every other driver failure passes through unchanged |
+| The tenant segment of a content key is 32 hex characters of SHA-256 | `sha/<tenant>/<group>/…`: the tenant id is hashed because it may be an email or anything else a path cannot hold, and two tenants on one segment would share a pool — so it is 128 bits of a hash nobody can aim. Before 0.5.0 it was 16 characters of xxh128; see [UPGRADE.md](UPGRADE.md) |
 | A malformed row is an exception, not a coerced `File` | `InvalidFileRowException`. Coercing until `File::create()` stops refusing turns a corrupted row into a plausible record pointing at the wrong object |
 | The blob primary key is `sha256(store:path)` | A unique index over the pair would need the whole 512-character path in the key (a prefix cannot enforce uniqueness), which MySQL refuses under the `COMPACT` row format, and a derived key makes two writers racing to create one blob collide on the primary key instead of producing two rows |
 

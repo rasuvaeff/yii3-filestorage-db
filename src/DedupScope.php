@@ -31,6 +31,8 @@ enum DedupScope: string
     /** One pool for everything. Discloses content existence across tenants. */
     case Global = 'global';
 
+    private const int TENANT_HEX_LENGTH = 32;
+
     /**
      * @param non-empty-string $groupName
      * @param non-empty-string|null $scopeId Null in a single-tenant application.
@@ -40,9 +42,11 @@ enum DedupScope: string
     public function keyFor(string $groupName, ?string $scopeId): string
     {
         // A tenant id comes from the application and may be an email, a UUID or
-        // a slug, so it is hashed rather than trusted as a path segment. Short
-        // is fine: this separates pools, it does not authenticate them.
-        $tenant = $scopeId === null ? 'shared' : substr(hash('xxh128', $scopeId), 0, 16);
+        // a slug, so it is hashed rather than trusted as a path segment. 128
+        // bits of SHA-256: two tenants landing on one segment would share a
+        // pool, and whoever picks a tenant id must not be able to arrange
+        // that — which 64 bits of a non-cryptographic hash did not rule out.
+        $tenant = $scopeId === null ? 'shared' : substr(hash('sha256', $scopeId), 0, self::TENANT_HEX_LENGTH);
 
         return match ($this) {
             self::TenantGroup => "sha/{$tenant}/{$groupName}",

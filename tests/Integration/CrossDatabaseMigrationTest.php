@@ -24,7 +24,9 @@ use Rasuvaeff\Yii3FilestorageDb\DbRepository;
 use Rasuvaeff\Yii3FilestorageDb\DbScopedFileResolver;
 use Rasuvaeff\Yii3FilestorageDb\DeduplicatingStorage;
 use Rasuvaeff\Yii3FilestorageDb\DeduplicatingStorageFactory;
+use Rasuvaeff\Yii3FilestorageDb\DuplicateId;
 use Rasuvaeff\Yii3FilestorageDb\ExactId;
+use Rasuvaeff\Yii3FilestorageDb\Exception\FileIdConflictException;
 use Rasuvaeff\Yii3FilestorageDb\Migration\M260807000000CreateFilestorageFileTable;
 use Rasuvaeff\Yii3FilestorageDb\Migration\M260807000001CreateFilestorageBlobTables;
 use Rasuvaeff\Yii3FilestorageDb\Migration\M261127000000AddFilestorageFileStorePathIndex;
@@ -103,6 +105,8 @@ final class CrossDatabaseMigrationTest
             $this->reservationsAndCollection($db);
             $this->tenantsDifferingInCaseOrTrailingSpaceAreApart($db);
             $this->fileIdsAreComparedByteForByte($database, $db);
+            $this->onlyADuplicateIdIsAnIdConflict($db);
+            $this->groupsAreComparedByteForByte($db);
             $this->referencedPaths($db);
             if ($database !== 'pgsql') {
                 // `LIKE` without `ESCAPE` on MySQL relies on the backslash
@@ -436,7 +440,9 @@ final class CrossDatabaseMigrationTest
 
             try {
                 $repository->save($this->file($other, 'g/other'));
-            } catch (IntegrityException) {
+            } catch (FileIdConflictException $e) {
+                // the family's exception, the driver's beneath it
+                Assert::instanceOf($e->getPrevious(), IntegrityException::class, $label);
                 $collided = true;
             }
 
@@ -492,6 +498,147 @@ final class CrossDatabaseMigrationTest
         Assert::true($scoped->delete('scoped'));
         Assert::true($repository->delete('unrelated'));
         Assert::true($repository->delete('abc'));
+    }
+
+    /**
+     * `save()` renames exactly one driver failure: the insert of an id that
+     * is taken. Each engine says it differently — MySQL and MariaDB by code
+     * 1062 on the key `PRIMARY`, PostgreSQL by SQLSTATE 23505 on a `…_pkey`
+     * constraint — and `yiisoft/db` raises the same `IntegrityException` for
+     * a NOT NULL column or any other unique index, which must stay what the
+     * driver said. Inside a transaction too: PostgreSQL has aborted it by
+     * then, so the answer cannot come from asking the database again.
+     */
+    private function onlyADuplicateIdIsAnIdConflict(ConnectionInterface $db): void
+    {
+        $scope = new FixedScope('tenant-a');
+        $scoped = new DbRepository($db, scopes: $scope);
+        $scoped->save($this->file('conflict', 'g/conflict'));
+        $scope->switchTo('tenant-b');
+
+        foreach (
+            [
+                'plain' => static fn() => $scoped->save(File::create(
+                    id: 'conflict',
+                    storeName: 'upload',
+                    groupName: 'common',
+                    relativePath: 'g/theirs',
+                    originalName: 'theirs.txt',
+                    size: 1,
+                    createdAt: new DateTimeImmutable('2026-01-01T00:00:00.000000+00:00'),
+                )),
+                'inside a transaction' => static fn() => $db->transaction(
+                    static fn() => $scoped->save(File::create(
+                        id: 'conflict',
+                        storeName: 'upload',
+                        groupName: 'common',
+                        relativePath: 'g/theirs',
+                        originalName: 'theirs.txt',
+                        size: 1,
+                        createdAt: new DateTimeImmutable('2026-01-01T00:00:00.000000+00:00'),
+                    )),
+                ),
+            ] as $how => $save
+        ) {
+            $conflict = null;
+
+            try {
+                $save();
+            } catch (FileIdConflictException $e) {
+                $conflict = $e;
+            }
+
+            Assert::instanceOf($conflict?->getPrevious(), IntegrityException::class, $how);
+        }
+
+        $scope->switchTo('tenant-a');
+        Assert::same($scoped->find('conflict')?->originalName, 'a.txt');
+
+        // the classifier on what the server itself answers
+        $raw = static function (array $row) use ($db): ?IntegrityException {
+            try {
+                $db->createCommand()->insert('filestorage_file', $row)->execute();
+            } catch (IntegrityException $e) {
+                return $e;
+            }
+
+            return null;
+        };
+        $row = [
+            'id' => 'conflict',
+            'store_name' => 'upload',
+            'group_name' => 'common',
+            'relative_path' => 'g/raw',
+            'original_name' => 'raw.txt',
+            'size' => 1,
+            'metadata' => '{}',
+            'created_at' => '2026-01-01T00:00:00.000000+00:00',
+            'updated_at' => '2026-01-01T00:00:00.000000+00:00',
+        ];
+        $duplicate = $raw($row);
+        $notNull = $raw(['id' => 'no-metadata', 'metadata' => null] + $row);
+        Assert::notNull($duplicate);
+        Assert::notNull($notNull);
+        Assert::true(DuplicateId::caused($db, $duplicate), $duplicate?->getMessage());
+        Assert::false(DuplicateId::caused($db, $notNull), $notNull?->getMessage());
+
+        // another unique index — one an application added — through save()
+        $db->createCommand()->createIndex('filestorage_file', 'uq_probe_name', 'original_name', 'UNIQUE')->execute();
+        $other = null;
+
+        try {
+            $scoped->save(File::create(
+                id: 'same-name',
+                storeName: 'upload',
+                groupName: 'common',
+                relativePath: 'g/same-name',
+                originalName: 'a.txt',
+                size: 1,
+                createdAt: new DateTimeImmutable('2026-01-01T00:00:00.000000+00:00'),
+            ));
+        } catch (\Throwable $e) {
+            $other = $e;
+        }
+        $db->createCommand()->dropIndex('filestorage_file', 'uq_probe_name')->execute();
+
+        Assert::instanceOf($other, IntegrityException::class);
+        Assert::null($scoped->find('same-name'));
+        Assert::true($scoped->delete('conflict'));
+    }
+
+    /**
+     * `files()` narrowed to groups. MySQL's and MariaDB's default collations
+     * ignore case, so `group_name IN ('Media')` alone would bring the rows of
+     * `media` there — another group, with another policy.
+     */
+    private function groupsAreComparedByteForByte(ConnectionInterface $db): void
+    {
+        $repository = new DbRepository($db);
+        foreach (['g1' => 'Media', 'g2' => 'media', 'g3' => 'MEDIA', 'g4' => 'docs'] as $id => $group) {
+            $repository->save(File::create(
+                id: $id,
+                storeName: 'upload',
+                groupName: $group,
+                relativePath: "g/{$id}",
+                originalName: 'a.txt',
+                size: 1,
+                createdAt: new DateTimeImmutable('2026-01-01T00:00:00.000000+00:00'),
+            ));
+        }
+        $ids = static fn(?array $groups): array => array_map(
+            static fn(File $file): string => $file->id,
+            iterator_to_array($repository->files(null, 100, $groups), preserve_keys: false),
+        );
+
+        Assert::same($ids(['Media']), ['g1']);
+        Assert::same($ids(['media', 'docs']), ['g2', 'g4']);
+        Assert::same($ids(['mEdIa']), []);
+        Assert::same($ids([]), []);
+        Assert::same($ids(null), ['g1', 'g2', 'g3', 'g4']);
+
+        foreach (['g1', 'g2', 'g3', 'g4'] as $id) {
+            Assert::true($repository->delete($id));
+        }
     }
 
     /**

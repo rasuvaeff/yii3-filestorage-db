@@ -9,10 +9,12 @@ use DateTimeImmutable;
 use Nyholm\Psr7\Factory\Psr17Factory;
 use Psr\Http\Message\StreamInterface;
 use Rasuvaeff\Yii3Filestorage\Exception\AddException;
+use Rasuvaeff\Yii3Filestorage\Exception\FileNotRemovedException;
 use Rasuvaeff\Yii3Filestorage\Exception\InvalidConfigException;
 use Rasuvaeff\Yii3Filestorage\Exception\PolicyViolationException;
 use Rasuvaeff\Yii3Filestorage\Exception\RemoveException;
 use Rasuvaeff\Yii3Filestorage\Exception\StoreException;
+use Rasuvaeff\Yii3Filestorage\Exception\UploadFailedException;
 use Rasuvaeff\Yii3Filestorage\Exception\UploadSizeException;
 use Rasuvaeff\Yii3Filestorage\Id\Uuid7IdGenerator;
 use Rasuvaeff\Yii3Filestorage\Mime\ExtensionMap;
@@ -21,6 +23,7 @@ use Rasuvaeff\Yii3Filestorage\Mime\MimeTypeDetectorInterface;
 use Rasuvaeff\Yii3Filestorage\Path\ContentAddressedKeyGeneratorInterface;
 use Rasuvaeff\Yii3Filestorage\Path\FlatSha256KeyGenerator;
 use Rasuvaeff\Yii3Filestorage\Path\RandomPathGenerator;
+use Rasuvaeff\Yii3Filestorage\Path\Sha256KeyGenerator;
 use Rasuvaeff\Yii3Filestorage\Policy\DeliveryPolicyRegistry;
 use Rasuvaeff\Yii3Filestorage\Policy\PolicyRegistry;
 use Rasuvaeff\Yii3Filestorage\Storage;
@@ -34,14 +37,15 @@ use Rasuvaeff\Yii3Filestorage\Store\FileSystem\PublicFileSystemStore;
 use Rasuvaeff\Yii3Filestorage\Store\Layout\FlatSiblingLayout;
 use Rasuvaeff\Yii3Filestorage\Store\StoreRegistry;
 use Rasuvaeff\Yii3Filestorage\Test\InMemoryStore;
-use Rasuvaeff\Yii3Filestorage\Test\MemoryBlobLedger;
 use Rasuvaeff\Yii3Filestorage\Upload;
+use Rasuvaeff\Yii3Filestorage\Url\ProxyUrlAwareStorageInterface;
 use Rasuvaeff\Yii3FilestorageDb\ContentKeyCheck;
 use Rasuvaeff\Yii3FilestorageDb\DbBlobLedger;
 use Rasuvaeff\Yii3FilestorageDb\DbRepository;
 use Rasuvaeff\Yii3FilestorageDb\DeduplicatingStorage;
 use Rasuvaeff\Yii3FilestorageDb\DeduplicatingStorageFactory;
 use Rasuvaeff\Yii3FilestorageDb\DedupScope;
+use Rasuvaeff\Yii3FilestorageDb\DedupSettings;
 use Rasuvaeff\Yii3FilestorageDb\Exception\MissingScopeException;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\ContentAddressableInMemoryStore;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\FaultyLedger;
@@ -51,6 +55,7 @@ use Rasuvaeff\Yii3FilestorageDb\Tests\Support\FixedScope;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\ForwardingStorage;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\NoMimeTypeDetector;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\PinnedProxyUrls;
+use Rasuvaeff\Yii3FilestorageDb\Tests\Support\ProxyAwareForwardingStorage;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\SlashRefusingKeyGenerator;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\SpyStream;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\SqliteDatabase;
@@ -190,7 +195,7 @@ final class DeduplicatingStorageTest
      */
     public function anUploadTooLargeToHashIsStoredUniquely(): void
     {
-        $storage = $this->factory()->create(dedupMaxBytes: 4);
+        $storage = $this->factory(settings: new DedupSettings(maxBytes: 4))->create();
 
         $first = $storage->add($this->upload('hello'));
         $second = $storage->add($this->upload('hello'));
@@ -209,7 +214,7 @@ final class DeduplicatingStorageTest
      */
     public function removingAFileOnTheUniquePathDeletesItsBytes(): void
     {
-        $storage = $this->factory()->create(dedupMaxBytes: 4);
+        $storage = $this->factory(settings: new DedupSettings(maxBytes: 4))->create();
         $file = $storage->add($this->upload('hello'));
 
         Assert::true($storage->remove($file->id));
@@ -315,27 +320,6 @@ final class DeduplicatingStorageTest
             DedupScope::TenantGroup->keyFor('common', null),
             hash('sha256', 'hello'),
         ))));
-    }
-
-    /**
-     * @return iterable<string, array{string, string}>
-     */
-    public static function zeroIntervalProvider(): iterable
-    {
-        yield 'zero grace' => ['deleteGracePeriod', 'PT0S'];
-        yield 'zero reservation ttl' => ['reservationTtl', 'PT0S'];
-    }
-
-    /**
-     * A zero grace period makes "scheduled" and "collectable" one instant,
-     * and a zero reservation TTL lets the sweep drop a claim mid-upload.
-     */
-    #[DataProvider('zeroIntervalProvider')]
-    public function anIntervalThatIsNotPositiveIsRefused(string $name, string $interval): void
-    {
-        Expect::exception(\InvalidArgumentException::class)->withMessageContaining($name);
-
-        $this->factory()->create(...[$name => new DateInterval($interval)]);
     }
 
     public function aGlobalScopeSharesAcrossTenants(): void
@@ -460,23 +444,6 @@ final class DeduplicatingStorageTest
 
 
     /**
-     * A ledger that is not the transactional one cannot promise the joint
-     * commit, and the message has to name what is bound instead — otherwise the
-     * operator is looking for a class nobody mentioned.
-     */
-    public function aNonTransactionalLedgerIsRefusedByName(): void
-    {
-        Expect::exception(InvalidConfigException::class)
-            ->withMessageContaining('Deduplication needs the transactional ' . DbBlobLedger::class)
-            ->withMessageContaining(
-                MemoryBlobLedger::class . ', which cannot promise that a file row and its blob reference commit '
-                . 'together',
-            );
-
-        $this->factory(ledger: new MemoryBlobLedger($this->repository))->create();
-    }
-
-    /**
      * The key generator is swappable. Without the fallback the default
      * installation has none; without honouring an injected one, configuring a
      * different layout does nothing.
@@ -530,7 +497,7 @@ final class DeduplicatingStorageTest
      */
     public function anUndeclaredBodyOverTheCapTakesTheUniquePath(): void
     {
-        $storage = $this->factory()->create(dedupMaxBytes: 4);
+        $storage = $this->factory(settings: new DedupSettings(maxBytes: 4))->create();
 
         $file = $storage->add(Upload::fromStream(new UnsizedStream($this->factory->createStream('hello')), 'a.txt', $this->factory));
 
@@ -544,7 +511,7 @@ final class DeduplicatingStorageTest
      */
     public function aBodyExactlyAtTheCapIsStillShared(): void
     {
-        $storage = $this->factory()->create(dedupMaxBytes: 5);
+        $storage = $this->factory(settings: new DedupSettings(maxBytes: 5))->create();
 
         Assert::same($storage->add($this->upload('hello'))->contentHash, hash('sha256', 'hello'));
     }
@@ -555,7 +522,7 @@ final class DeduplicatingStorageTest
      */
     public function aDeclaredSizeOverTheCapIsRefusedWithoutReading(): void
     {
-        $storage = $this->factory()->create(dedupMaxBytes: 4);
+        $storage = $this->factory(settings: new DedupSettings(maxBytes: 4))->create();
 
         Assert::null($storage->add($this->upload('hello'))->contentHash);
     }
@@ -574,7 +541,7 @@ final class DeduplicatingStorageTest
 
     public static function scopeKeyProvider(): iterable
     {
-        $hashed = substr(hash('xxh128', 'tenant-a'), 0, 16);
+        $hashed = substr(hash('sha256', 'tenant-a'), 0, 32);
 
         yield 'tenant and group' => [DedupScope::TenantGroup, 'tenant-a', "sha/{$hashed}/avatars"];
         yield 'tenant only' => [DedupScope::Tenant, 'tenant-a', "sha/{$hashed}"];
@@ -583,15 +550,20 @@ final class DeduplicatingStorageTest
     }
 
     /**
-     * Sixteen hex characters, not the whole digest and not a truncation that
-     * would collide across tenants at any realistic count.
+     * 128 bits of SHA-256: two tenants on one segment would share a pool, and
+     * whoever picks a tenant id must not be able to arrange that. It used to
+     * be 64 bits of xxh128, which is not a hash anybody claims is hard to
+     * collide on purpose. The value is pinned: changing it repartitions every
+     * pool of every installation.
      */
-    public function theHashedTenantIsSixteenCharactersWide(): void
+    public function theTenantSegmentIsThirtyTwoHexCharactersOfSha256(): void
     {
         $segment = explode('/', DedupScope::Tenant->keyFor('avatars', 'tenant-a'))[1];
 
-        Assert::same(\strlen($segment), 16);
-        Assert::same(preg_match('/^[0-9a-f]{16}\z/', $segment), 1);
+        Assert::same($segment, '80a707af7dc77ee1228f9127180f3964');
+        Assert::same(\strlen($segment), 32);
+        Assert::same($segment, substr(hash('sha256', 'tenant-a'), 0, 32));
+        Assert::true($segment !== substr(hash('xxh128', 'tenant-a'), 0, 16));
     }
 
 
@@ -618,7 +590,7 @@ final class DeduplicatingStorageTest
      */
     public function theCapCountsAcrossReads(): void
     {
-        $storage = $this->factory()->create(dedupMaxBytes: 300_000);
+        $storage = $this->factory(settings: new DedupSettings(maxBytes: 300_000))->create();
         $contents = str_repeat('x', 700_000);
 
         $file = $storage->add(Upload::fromStream(
@@ -706,24 +678,32 @@ final class DeduplicatingStorageTest
     }
 
     /**
-     * A decorator over a decorator delegates down to core's facade; a wrapped
-     * facade that cannot swap its generator is refused by name rather than
-     * silently minting through the unpinned one.
+     * The call is handed on to the wrapped facade through core's
+     * `ProxyUrlAwareStorageInterface`, not through the concrete `Storage`
+     * class: a decorator over a decorator works, and so does an application's
+     * own decorator in between — which the check for the two known classes
+     * used to refuse. A wrapped facade that cannot swap its generator is still
+     * refused by name rather than silently minting through the unpinned one.
      */
-    public function withProxyUrlsReachesCoresFacadeOrRefuses(): void
+    public function withProxyUrlsIsHandedOnThroughTheInterfaceOrRefused(): void
     {
         $file = $this->storage->add($this->upload('hello'));
-        Assert::instanceOf($this->storage, DeduplicatingStorage::class);
+        Assert::instanceOf($this->storage, ProxyUrlAwareStorageInterface::class);
         $outer = $this->wrapping($this->storage);
+        $throughAnother = $this->wrapping(new ProxyAwareForwardingStorage($this->storage));
 
         Assert::same(
             $outer->withProxyUrls(new PinnedProxyUrls('tenant-b'))->urlFor($file, $this->at('02:00')),
             "/files/tenant-b/{$file->id}",
         );
+        Assert::same(
+            $throughAnother->withProxyUrls(new PinnedProxyUrls('tenant-d'))->urlFor($file, $this->at('02:00')),
+            "/files/tenant-d/{$file->id}",
+        );
 
         Expect::exception(InvalidConfigException::class)->withMessage(
-            'withProxyUrls() needs the wrapped facade to be ' . Storage::class . ' or another '
-            . DeduplicatingStorage::class . '; ' . ForwardingStorage::class . ' cannot change its proxy URL generator',
+            'withProxyUrls() needs the wrapped facade to implement ' . ProxyUrlAwareStorageInterface::class
+            . '; ' . ForwardingStorage::class . ' cannot change its proxy URL generator',
         );
 
         $this->wrapping(new ForwardingStorage($this->storage))->withProxyUrls(new PinnedProxyUrls('tenant-c'));
@@ -866,13 +846,14 @@ final class DeduplicatingStorageTest
     private function factory(
         ?StoreRegistry $stores = null,
         ?FixedScope $scopes = null,
-        ?BlobLedgerInterface $ledger = null,
+        ?DbBlobLedger $ledger = null,
         ?ContentAddressedKeyGeneratorInterface $keys = null,
         ?PolicyRegistry $policies = null,
         ?MimeTypeDetectorInterface $mimeTypeDetector = null,
         ?ExtensionMap $extensions = null,
         ?\Rasuvaeff\Yii3Filestorage\Id\IdGeneratorInterface $idGenerator = null,
         ?string $defaultGroup = null,
+        ?DedupSettings $settings = null,
     ): DeduplicatingStorageFactory {
         $stores ??= new StoreRegistry([$this->store]);
         $clock = new StaticClock($this->at('00:00'));
@@ -891,6 +872,7 @@ final class DeduplicatingStorageTest
             keys: $keys,
             extensions: $extensions,
             defaultGroup: $defaultGroup,
+            settings: $settings ?? new DedupSettings(),
         );
     }
 
@@ -1023,19 +1005,33 @@ final class DeduplicatingStorageTest
         Assert::same($this->store->writeCount(), 0);
     }
 
-    public function aFailureToReleaseTheFileRowSurfacesARemoveException(): void
+    /**
+     * A release that fails removed nothing — the row and its bytes are both
+     * still there — and core names that outcome `FileNotRemovedException`.
+     * `RemoveException` means the opposite half: the row is gone and the
+     * object is left. Reporting this one as that sent the caller looking for
+     * an orphan that does not exist.
+     */
+    public function aFailureToReleaseTheFileRowIsAFileNotRemovedException(): void
     {
         $file = $this->storage->add($this->upload('hello'));
-        $this->database->db->createCommand()->dropTable('filestorage_file')->execute();
+        $ledger = new FaultyLedger($this->ledger, releaseFile: true);
+        $storage = $this->direct(store: $this->store, keys: new Sha256KeyGenerator(), ledger: $ledger);
+        $refused = null;
 
         try {
-            $this->storage->remove($file->id);
-            Assert::fail('Expected RemoveException');
-        } catch (RemoveException $e) {
-            Assert::same($e->getMessage(), sprintf('Failed to release file "%s"', $file->id));
-            Assert::same($e->getCode(), 0);
-            Assert::instanceOf($e->getPrevious(), \Throwable::class);
+            $storage->remove($file->id);
+        } catch (FileNotRemovedException $e) {
+            $refused = $e;
         }
+
+        Assert::same($refused?->getMessage(), sprintf('Failed to release file "%s"', $file->id));
+        Assert::same($refused?->getCode(), 0);
+        Assert::instanceOf($refused?->getPrevious(), \RuntimeException::class);
+        // nothing was removed
+        Assert::same($this->repository->find($file->id)?->id, $file->id);
+        Assert::same($this->store->bytesAt($file->relativePath), 'hello');
+        Assert::same($this->ledger->find($this->blobOf($file->relativePath))?->referenceCount, 1);
     }
 
     /**
@@ -1044,12 +1040,69 @@ final class DeduplicatingStorageTest
      */
     public function aDeclaredSizeOverTheCapWinsOverTheRealBytes(): void
     {
-        $storage = $this->factory()->create(dedupMaxBytes: 10);
+        $storage = $this->factory(settings: new DedupSettings(maxBytes: 10))->create();
         $stream = new SpyStream($this->factory->createStream('hello'), reportedSize: 100);
 
         $file = $storage->add(Upload::fromStream($stream, 'a.txt', $this->factory));
 
         Assert::null($file->contentHash);
+    }
+
+    /**
+     * The detected type travels to the store with the bytes: a backend that
+     * keeps one beside the object (an S3 `Content-Type`) would otherwise serve
+     * a shared blob as `application/octet-stream`.
+     */
+    public function theDetectedMediaTypeIsHandedToTheStore(): void
+    {
+        $text = $this->storage->add($this->upload('hello'));
+        $untyped = $this->factory(mimeTypeDetector: new NoMimeTypeDetector())->create()->add($this->upload('other'));
+
+        Assert::same($text->mimeType, 'text/plain');
+        Assert::same($this->store->mediaTypeGivenFor($text->relativePath), 'text/plain');
+        Assert::null($untyped->mimeType);
+        Assert::null($this->store->mediaTypeGivenFor($untyped->relativePath));
+        Assert::false($this->store->mediaTypeGivenFor('never/published'));
+    }
+
+    /**
+     * The settings the factory was built with are the storage's, and the one
+     * thing `create()` may still override is the scope. A null cap is no cap.
+     */
+    public function theFactorysSettingsReachTheStorage(): void
+    {
+        $settings = new DedupSettings(
+            scope: DedupScope::Global,
+            maxBytes: null,
+            reservationTtl: new DateInterval('PT2M'),
+            deleteGracePeriod: new DateInterval('PT3H'),
+        );
+        $contents = str_repeat('x', 300_000);
+
+        $file = $this->factory(settings: $settings)->create()->add($this->upload($contents));
+        $tenantKeyed = $this->factory(settings: $settings)->create(scope: DedupScope::Tenant)->add($this->upload('hi'));
+
+        // no cap: hashed and shared whatever its size, under the global scope
+        Assert::same($file->contentHash, hash('sha256', $contents));
+        Assert::string($file->relativePath)->startsWith('sha/');
+        Assert::string($file->relativePath)->notContains('shared');
+        Assert::string($tenantKeyed->relativePath)->startsWith('sha/shared/');
+
+        // the grace period is the settings': three hours after the remove
+        $storage = $this->factory(settings: $settings)->create();
+        Assert::true($storage->remove($file->id));
+        Assert::same($this->ledger->find($this->blobOf($file->relativePath))?->deleteAfter?->format('H:i'), '03:00');
+    }
+
+    /**
+     * A stall met while the type is sniffed is the same failure, raised by
+     * core's detector before this class reads a byte.
+     */
+    public function aStallWhileSniffingIsAnUploadFailureToo(): void
+    {
+        Expect::exception(UploadFailedException::class)->withMessageContaining('no bytes before EOF');
+
+        $this->storage->add(Upload::fromStream(StallingStream::midStream('hello world'), 'a.txt', $this->factory));
     }
 
     /**
@@ -1076,20 +1129,14 @@ final class DeduplicatingStorageTest
 
     public static function defaultGroupsProvider(): iterable
     {
-        $fiveArguments = [
-            DedupScope::TenantGroup,
-            null,
-            104_857_600,
-            new DateInterval('PT15M'),
-            new DateInterval('PT1H'),
-        ];
+        $otherArguments = [DedupScope::TenantGroup, null];
 
         yield 'the factory\'s group' => ['media', [], 'media'];
         yield 'the factory\'s group, another argument named' => ['media', ['scope' => DedupScope::Tenant], 'media'];
-        yield 'the factory\'s group, every other argument positional' => ['media', $fiveArguments, 'media'];
+        yield 'the factory\'s group, every other argument positional' => ['media', $otherArguments, 'media'];
         yield 'create() names one' => ['media', ['defaultGroup' => 'docs'], 'docs'];
         yield 'create() names the library default' => ['media', ['defaultGroup' => 'common'], 'common'];
-        yield 'create() names one positionally' => ['media', [...$fiveArguments, 'docs'], 'docs'];
+        yield 'create() names one positionally' => ['media', [...$otherArguments, 'docs'], 'docs'];
         yield 'a factory built without one' => [null, [], 'common'];
         yield 'a factory built without one, create() names one' => [null, ['defaultGroup' => 'docs'], 'docs'];
     }
@@ -1097,13 +1144,15 @@ final class DeduplicatingStorageTest
     /**
      * A read that returns nothing before the end is a stall, not the end.
      * Taking it for the end hashed and stored the part that had arrived as if
-     * it were the whole upload. It is the add failing, as in the base facade,
-     * and nothing is left behind: no object, no row, no reservation.
+     * it were the whole upload. It is the upload failing — the client's side,
+     * `UploadFailedException`, thrown as it is the way the base facade throws
+     * it, not an `AddException` and not a store failure — and nothing is left
+     * behind: no object, no row, no reservation.
      *
      * @param \Closure(Psr17Factory): StreamInterface $body
      */
     #[DataProvider('stalledBodiesProvider')]
-    public function aStalledReadIsAnAddExceptionAndNothingIsWritten(\Closure $body): void
+    public function aStalledReadIsAnUploadFailureAndNothingIsWritten(\Closure $body): void
     {
         // no detector: it reads the head too, and this is about the hashing pass
         $storage = $this->factory(mimeTypeDetector: new NoMimeTypeDetector())->create();
@@ -1111,16 +1160,12 @@ final class DeduplicatingStorageTest
 
         try {
             $storage->add(Upload::fromStream($body($this->factory), 'a.txt', $this->factory));
-        } catch (AddException $e) {
+        } catch (UploadFailedException $e) {
             $refused = $e;
         }
 
-        Assert::same($refused?->getMessage(), 'Failed to read the upload while hashing it');
-        Assert::instanceOf($refused?->getPrevious(), StoreException::class);
-        Assert::same(
-            $refused?->getPrevious()?->getMessage(),
-            'Could not hash upload: the stream returned no bytes before EOF',
-        );
+        Assert::same($refused?->getMessage(), 'Could not hash upload: the stream returned no bytes before EOF');
+        Assert::null($refused?->getPrevious());
         Assert::same($this->store->writeCount(), 0);
         foreach (['filestorage_file', 'filestorage_blob', 'filestorage_blob_reservation'] as $table) {
             Assert::same((new \Yiisoft\Db\Query\Query($this->database->db))->from($table)->count(), 0, $table);
@@ -1166,7 +1211,7 @@ final class DeduplicatingStorageTest
     {
         $other = new InMemoryStore('archive', $this->factory, new StaticClock($this->at('00:00')));
         $storage = $this->factory(stores: new StoreRegistry([$other, $this->store], 'archive'))
-            ->create(storeName: 'upload', dedupMaxBytes: 4);
+            ->create(storeName: 'upload');
 
         $file = $storage->add($this->upload('hello'));
 
@@ -1176,7 +1221,7 @@ final class DeduplicatingStorageTest
 
     /**
      * A body that does not declare its length is bounded by the group's
-     * `maxBytes` while it is hashed, not only by `dedupMaxBytes` — the policy
+     * `maxBytes` while it is hashed, not only by the dedup cap — the policy
      * limit is usually far smaller, and reading 100 MB to refuse 1 MB is the
      * cost the policy exists to avoid. The base facade's exception, before
      * anything is reserved.
@@ -1355,7 +1400,7 @@ final class DeduplicatingStorageTest
      */
     public function withoutARegistryAUniqueFileIsDeletedFromTheDeduplicatingStore(): void
     {
-        $file = $this->factory()->create(dedupMaxBytes: 4)->add($this->upload('hello'));
+        $file = $this->factory(settings: new DedupSettings(maxBytes: 4))->create()->add($this->upload('hello'));
         $storage = $this->direct(store: $this->store, keys: new \Rasuvaeff\Yii3Filestorage\Path\Sha256KeyGenerator());
 
         Assert::true($storage->remove($file->id));
@@ -1385,7 +1430,7 @@ final class DeduplicatingStorageTest
      */
     public function aRowRemovedConcurrentlyIsNotReportedOrDeletedAgain(): void
     {
-        $file = $this->factory()->create(dedupMaxBytes: 4)->add($this->upload('hello'));
+        $file = $this->factory(settings: new DedupSettings(maxBytes: 4))->create()->add($this->upload('hello'));
         $connection = new \Rasuvaeff\Yii3FilestorageDb\Tests\Support\InterceptingConnection($this->database->db);
         $connection->onTransaction = function (\Closure $proceed) use ($file): mixed {
             $this->database->db->createCommand()->delete('filestorage_file', ['id' => $file->id])->execute();

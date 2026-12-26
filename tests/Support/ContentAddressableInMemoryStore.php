@@ -41,6 +41,9 @@ final class ContentAddressableInMemoryStore implements ContentAddressableStoreIn
     /** @var array<string, Closure(StreamInterface): StreamInterface> */
     private array $streamWrappers = [];
 
+    /** @var array<string, string|null> The media type each publish was handed, by path. */
+    private array $mediaTypes = [];
+
     /** @var int<0, max>|null */
     private ?int $reuseSize = null;
 
@@ -115,8 +118,14 @@ final class ContentAddressableInMemoryStore implements ContentAddressableStoreIn
     }
 
     #[Override]
-    public function putIfAbsent(Upload $upload, StoredObjectId $object, int $maxBytes = 0): StoreResult
-    {
+    public function putIfAbsent(
+        Upload $upload,
+        StoredObjectId $object,
+        ?string $mediaType = null,
+        int $maxBytes = 0,
+    ): StoreResult {
+        $this->mediaTypes[$object->relativePath] = $mediaType;
+
         if ($this->failNextPut) {
             $this->failNextPut = false;
 
@@ -126,7 +135,7 @@ final class ContentAddressableInMemoryStore implements ContentAddressableStoreIn
         if ($this->nextAnswer !== null) {
             [$relativePath, $externalId] = $this->nextAnswer;
             $this->nextAnswer = null;
-            $written = $this->putIfAbsent($upload, $object, $maxBytes);
+            $written = $this->putIfAbsent($upload, $object, $mediaType, $maxBytes);
 
             return new StoreResult(
                 relativePath: $relativePath,
@@ -159,6 +168,15 @@ final class ContentAddressableInMemoryStore implements ContentAddressableStoreIn
             pathGenerator: new FixedPathGenerator($object->relativePath),
             maxBytes: $maxBytes,
         );
+    }
+
+    /**
+     * The media type the last publish at this path was handed; `false` when
+     * nothing was published there.
+     */
+    public function mediaTypeGivenFor(string $relativePath): string|false|null
+    {
+        return \array_key_exists($relativePath, $this->mediaTypes) ? $this->mediaTypes[$relativePath] : false;
     }
 
     public function writeCount(): int
