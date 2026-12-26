@@ -280,7 +280,10 @@ use `new FlatSha256KeyGenerator(prefix: 'blobs')` + `FlatSiblingLayout`.
 `add()`: hash (stops at the group's `maxBytes` → `UploadSizeException`; a read
 returning nothing before EOF → core's `UploadFailedException`, thrown as it
 is, nothing written) → `reserve()` → `putIfAbsent()` with the detected media
-type → `commit()`; `release()` on any failure. Above `deduplication.maxBytes`:
+type → `commit()`; `release()` on any failure. `BlobBusyException` (the collector
+is deleting this very blob) reaches the caller: retry a bounded number of times
+with a fresh `Upload`; a crashed collector keeps the blob busy for its lease
+(5 minutes in `filestorage:gc`). Above `deduplication.maxBytes`:
 the base facade's `add()` into this same store. `remove()`: `releaseFile()`;
 shared bytes are never deleted there, a unique-path row's object is deleted as
 the base facade would. `false`: no such file. `FileNotRemovedException`: the
