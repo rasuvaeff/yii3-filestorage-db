@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.4.1 — 2026-12-26
 
 - **Upgrading:** run `migrate:up` on MySQL/MariaDB — see `UPGRADE.md`.
 - **Fixed:** on MySQL and MariaDB a file id was compared by the column's default collation, which ignores case and accents (MariaDB's also trailing spaces): `find('ABC')` returned the row `abc`, `delete('ABC')` deleted it, `updateContentHash('ABC')` rewrote its hash, `DbScopedFileResolver::findInScope('ABC')` served it, and `save()` of a file with the id `ABC` overwrote it. Every statement that picks a row by id now adds `CAST(id AS BINARY) = :id` beside `id = :id` on the MySQL driver; the plain predicate still resolves through the primary key (`EXPLAIN` on MySQL 8.4 and MariaDB 11.8). No migration: `filestorage_attachment.file_id` references the column. PostgreSQL and SQLite compared exactly already.
