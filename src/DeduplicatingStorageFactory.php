@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Rasuvaeff\Yii3FilestorageDb;
 
-use DateInterval;
 use Psr\Clock\ClockInterface;
 use Rasuvaeff\Yii3Filestorage\Exception\InvalidConfigException;
 use Rasuvaeff\Yii3Filestorage\Id\IdGeneratorInterface;
@@ -15,7 +14,6 @@ use Rasuvaeff\Yii3Filestorage\Path\Sha256KeyGenerator;
 use Rasuvaeff\Yii3Filestorage\Policy\PolicyRegistry;
 use Rasuvaeff\Yii3Filestorage\Repository\FileScopeProviderInterface;
 use Rasuvaeff\Yii3Filestorage\StorageInterface;
-use Rasuvaeff\Yii3Filestorage\Store\BlobLedgerInterface;
 use Rasuvaeff\Yii3Filestorage\Store\ContentAddressableStoreInterface;
 use Rasuvaeff\Yii3Filestorage\Store\StoreRegistry;
 
@@ -39,24 +37,23 @@ use Rasuvaeff\Yii3Filestorage\Store\StoreRegistry;
  */
 final readonly class DeduplicatingStorageFactory
 {
-    /**
-     * How many arguments `create()` receives when `$defaultGroup` is among
-     * them — it is the last one, by position or by name.
-     */
-    private const int ARGUMENTS_WITH_DEFAULT_GROUP = 6;
+    private const string DEFAULT_GROUP = 'common';
 
     /**
      * @param non-empty-string|null $defaultGroup The group an `add()` without
      *        one goes to — the base facade's. `config/di.php` passes core's
      *        `defaultGroup` parameter, so replacing `StorageInterface` with
      *        this factory's product does not move group-less uploads to
-     *        another group and another policy. Null: `create()`'s own default.
+     *        another group and another policy. Null: `common`.
+     * @param DedupSettings $settings Built by `config/di.php` from the
+     *        `deduplication` params, the same instance `filestorage:deduplicate`
+     *        gets.
      */
     public function __construct(
         private StorageInterface $unique,
         private StoreRegistry $stores,
         private DbRepository $repository,
-        private BlobLedgerInterface $ledger,
+        private DbBlobLedger $ledger,
         private MimeTypeDetectorInterface $mimeTypeDetector,
         private IdGeneratorInterface $idGenerator,
         private PolicyRegistry $policies,
@@ -65,38 +62,33 @@ final readonly class DeduplicatingStorageFactory
         private ?ContentAddressedKeyGeneratorInterface $keys = null,
         private ?ExtensionMap $extensions = null,
         private ?string $defaultGroup = null,
+        private DedupSettings $settings = new DedupSettings(),
     ) {}
 
     /**
-     * @param non-empty-string|null $storeName Defaults to the registry's default store.
-     * @param string $defaultGroup Passed, it wins. Left out, the group the
-     *        factory was constructed with is used — under this package's DI
-     *        wiring that is core's `defaultGroup` parameter — and `common`
-     *        only when the factory was given none.
+     * Every argument is an override; left out, each one is what the factory
+     * was built with. The size cap and the two delays are not arguments at
+     * all: they come from {@see DedupSettings} alone, because the migration
+     * command and the collector have to run with the same ones.
+     *
+     * @param DedupScope|null $scope Null: the scope of the settings. Another
+     *        one here has to be passed to `filestorage:deduplicate --scope`
+     *        as well.
+     * @param non-empty-string|null $storeName Null: the registry's default store.
+     * @param non-empty-string|null $defaultGroup Null: the group the factory
+     *        was built with.
      *
      * @throws InvalidConfigException When the store cannot deduplicate safely:
      *         no atomic put-if-absent, a ledger on another connection, content
      *         keys the store's layout cannot delete one by one, or — with a
      *         scope provider bound and a scope other than `Global` — keys that
      *         leave the tenant out.
-     * @throws \InvalidArgumentException When `reservationTtl` or
-     *         `deleteGracePeriod` is not a positive interval.
      */
     public function create(
-        DedupScope $scope = DedupScope::TenantGroup,
+        ?DedupScope $scope = null,
         ?string $storeName = null,
-        int $dedupMaxBytes = 104_857_600,
-        DateInterval $reservationTtl = new DateInterval('PT15M'),
-        DateInterval $deleteGracePeriod = new DateInterval('PT1H'),
-        string $defaultGroup = 'common',
+        ?string $defaultGroup = null,
     ): DeduplicatingStorage {
-        // The parameter's default cannot say "not passed", and changing it is
-        // a signature change. The argument count can: `$defaultGroup` is the
-        // last parameter, so it was passed exactly when all six were.
-        if (\func_num_args() < self::ARGUMENTS_WITH_DEFAULT_GROUP) {
-            $defaultGroup = $this->defaultGroup ?? $defaultGroup;
-        }
-
         $store = $this->stores->get($storeName);
 
         if (!$store instanceof ContentAddressableStoreInterface) {
@@ -106,14 +98,6 @@ final readonly class DeduplicatingStorageFactory
                 . 'put-if-absent, which not every adapter can promise — with Flysystem, bind '
                 . 'FlysystemContentAddressableStore and declare AdapterSemantics. Without it, keep the base '
                 . 'StorageInterface binding: unique storage is fully functional, just not deduplicating',
-            );
-        }
-
-        if (!$this->ledger instanceof DbBlobLedger) {
-            throw new InvalidConfigException(
-                'Deduplication needs the transactional ' . DbBlobLedger::class . '. The ledger currently bound is '
-                . $this->ledger::class . ', which cannot promise that a file row and its blob reference commit '
-                . 'together',
             );
         }
 
@@ -128,22 +112,17 @@ final readonly class DeduplicatingStorageFactory
 
         // the content-key checks run in DeduplicatingStorage's constructor,
         // so a storage built without this factory gets them too
-        $keys = $this->keys ?? new Sha256KeyGenerator();
-
         return new DeduplicatingStorage(
             unique: $this->unique,
             ledger: $this->ledger,
             store: $store,
-            keys: $keys,
+            keys: $this->keys ?? new Sha256KeyGenerator(),
             mimeTypeDetector: $this->mimeTypeDetector,
             idGenerator: $this->idGenerator,
             policies: $this->policies,
             clock: $this->clock,
-            scope: $scope,
-            dedupMaxBytes: $dedupMaxBytes,
-            reservationTtl: $reservationTtl,
-            deleteGracePeriod: $deleteGracePeriod,
-            defaultGroup: $defaultGroup,
+            settings: $scope === null ? $this->settings : $this->settings->withScope($scope),
+            defaultGroup: $defaultGroup ?? $this->defaultGroup ?? self::DEFAULT_GROUP,
             scopes: $this->scopes,
             extensions: $this->extensions ?? new ExtensionMap(),
             stores: $this->stores,

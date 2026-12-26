@@ -105,8 +105,8 @@ final class LedgerConcurrencyTest
         $bobReservation = $this->bob->reserve($this->blob(), self::HASH, 12, $this->at('00:10'));
 
         // Interleaved on purpose: each commits after the other has reserved.
-        $this->alice->commit($aliceReservation, SqliteDatabase::file('a'));
-        $this->bob->commit($bobReservation, SqliteDatabase::file('b'));
+        $this->alice->commit($aliceReservation, SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
+        $this->bob->commit($bobReservation, SqliteDatabase::file('b'), SqliteDatabase::graceEnd());
 
         $record = $this->alice->find($this->blob());
         Assert::same($record?->state, BlobState::Active);
@@ -125,6 +125,7 @@ final class LedgerConcurrencyTest
         $this->alice->commit(
             $this->alice->reserve($this->blob(), self::HASH, 12, $this->at('00:10')),
             SqliteDatabase::file('a'),
+            SqliteDatabase::graceEnd(),
         );
 
         // Alice removes the last reference; the blob is scheduled, not deleted.
@@ -133,7 +134,7 @@ final class LedgerConcurrencyTest
 
         // Bob arrives before the grace period ends and revives it.
         $bobReservation = $this->bob->reserve($this->blob(), self::HASH, 12, $this->at('00:20'));
-        $this->bob->commit($bobReservation, SqliteDatabase::file('b'));
+        $this->bob->commit($bobReservation, SqliteDatabase::file('b'), SqliteDatabase::graceEnd());
 
         // And now the collector runs. It must not take a blob Bob references.
         Assert::null($this->alice->claimForDeletion($this->at('02:00'), $this->at('02:05')));
@@ -249,6 +250,7 @@ final class LedgerConcurrencyTest
         $this->alice->commit(
             $this->alice->reserve($this->blob(), self::HASH, 12, $this->at('00:10')),
             SqliteDatabase::file('a'),
+            SqliteDatabase::graceEnd(),
         );
 
         // A sweep and a collection pass by another worker must leave it alone.
@@ -298,7 +300,7 @@ final class LedgerConcurrencyTest
         $abandoned = $this->alice->claimForDeletion($this->at('01:00'), $this->at('01:05'));
 
         $bob = $this->ledgerOn($this->second, $this->bobFiles, '01:06');
-        $bob->commit($bob->reserve($this->blob(), self::HASH, 12, $this->at('01:20')), SqliteDatabase::file('b'));
+        $bob->commit($bob->reserve($this->blob(), self::HASH, 12, $this->at('01:20')), SqliteDatabase::file('b'), SqliteDatabase::graceEnd());
 
         Assert::false($this->alice->completeDeletion($abandoned ?? $this->fail()));
         Assert::same($this->alice->find($this->blob())?->state, BlobState::Active);
@@ -328,6 +330,7 @@ final class LedgerConcurrencyTest
         $this->alice->commit(
             $this->alice->reserve($this->blob(), self::HASH, 12, $this->at('00:10')),
             SqliteDatabase::file('a'),
+            SqliteDatabase::graceEnd(),
         );
 
         $transaction = $this->second->beginTransaction();
@@ -351,7 +354,7 @@ final class LedgerConcurrencyTest
         $refused = false;
 
         try {
-            $this->bob->commit($reservation, SqliteDatabase::file('b'));
+            $this->bob->commit($reservation, SqliteDatabase::file('b'), SqliteDatabase::graceEnd());
         } catch (\Rasuvaeff\Yii3Filestorage\Exception\LedgerException) {
             $refused = true;
         }
@@ -382,8 +385,8 @@ final class LedgerConcurrencyTest
         $bobReservation = $bob->reserve($this->blob(), self::HASH, 12, $this->at('00:10'));
 
         // call 1 is the read of the row's previous blob, call 2 the save
-        $aliceScope->runOnCall(2, fn() => $bob->commit($bobReservation, SqliteDatabase::file('b')));
-        $alice->commit($aliceReservation, SqliteDatabase::file('a'));
+        $aliceScope->runOnCall(2, fn() => $bob->commit($bobReservation, SqliteDatabase::file('b'), SqliteDatabase::graceEnd()));
+        $alice->commit($aliceReservation, SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
 
         $record = $this->alice->find($this->blob());
         Assert::same($record?->state, BlobState::Active);
@@ -409,11 +412,12 @@ final class LedgerConcurrencyTest
         $alice->commit(
             $alice->reserve($this->blob(), self::HASH, 12, $this->at('00:10')),
             SqliteDatabase::file('a'),
+            SqliteDatabase::graceEnd(),
         );
         $bobReservation = $bob->reserve($this->blob(), self::HASH, 12, $this->at('00:10'));
 
         // call 1 reads the file's blob, call 2 is the delete of its row
-        $aliceScope->runOnCall(2, fn() => $bob->commit($bobReservation, SqliteDatabase::file('b')));
+        $aliceScope->runOnCall(2, fn() => $bob->commit($bobReservation, SqliteDatabase::file('b'), SqliteDatabase::graceEnd()));
         Assert::true($alice->releaseFile('a', $this->at('01:00')));
 
         $record = $this->alice->find($this->blob());
@@ -445,8 +449,8 @@ final class LedgerConcurrencyTest
         $failure = null;
 
         try {
-            $aliceScope->runOnCall(2, fn() => $bob->commit($bobReservation, SqliteDatabase::file('b')));
-            $alice->commit($aliceReservation, SqliteDatabase::file('a'));
+            $aliceScope->runOnCall(2, fn() => $bob->commit($bobReservation, SqliteDatabase::file('b'), SqliteDatabase::graceEnd()));
+            $alice->commit($aliceReservation, SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
             $transaction->commit();
         } catch (\Rasuvaeff\Yii3Filestorage\Exception\LedgerException $e) {
             $failure = $e;
@@ -485,6 +489,7 @@ final class LedgerConcurrencyTest
             $writer->commit(
                 $writer->reserve($this->blob(), self::HASH, 12, $this->at('00:10')),
                 SqliteDatabase::file($id),
+                SqliteDatabase::graceEnd(),
             );
 
             // Every other round, the *other* worker removes an older row and

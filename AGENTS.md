@@ -10,16 +10,22 @@ makes deduplicated bytes safe to delete. Namespace
 `Rasuvaeff\Yii3FilestorageDb`.
 
 Public API: `DbRepository` (core's `RepositoryInterface` +
-`MaintenanceRepositoryInterface`), `DbScopedFileResolver`
-(`ScopedFileResolverInterface`), `DbBlobLedger` (`BlobLedgerBatchLookupInterface`,
-which extends `BlobLedgerInterface`),
-`DeduplicatingStorage` / `DeduplicatingStorageFactory` / `DedupScope`,
-`Command\DeduplicateCommand`, the
-table-name value objects `FileTableName` / `BlobTableName` /
-`BlobReservationTableName`, the migrations under `src/Migration/`, and
-`Exception\InvalidFileRowException`. `FileRowMapper`, `Timestamps`,
-`BlobRowId`, `PositiveInterval`, `ContentKeyCheck`, `ExactCollation` and
-`ExactId` are `@internal`.
+`MaintenanceRepositoryInterface` + `BatchRepositoryInterface`),
+`DbScopedFileResolver` (`ScopedFileResolverInterface`), `DbBlobLedger`
+(`BlobLedgerBatchLookupInterface`, which extends `BlobLedgerInterface`),
+`DeduplicatingStorage` (core's `ProxyUrlAwareStorageInterface`) /
+`DeduplicatingStorageFactory` / `DedupScope` / `DedupSettings`,
+`Command\DeduplicateCommand` (its name, options and exit codes — the
+constructor is `@internal`, the container builds it), the table-name value
+objects `FileTableName` / `BlobTableName` / `BlobReservationTableName`, the
+migrations under `src/Migration/`, and `Exception\InvalidFileRowException`,
+`Exception\MissingScopeException`, `Exception\FileIdConflictException`.
+`FileRowMapper`, `Timestamps`, `BlobRowId`, `PositiveInterval`,
+`ContentKeyCheck`, `ExactCollation`, `ExactId` and `DuplicateId` are
+`@internal` classes. `@internal` at method level, and out of the docs: the
+ledger's plumbing — `DbRepository::findBlobRowId()`, `::hasTenantRows()`,
+`save()`'s `$blob` parameter, `DbBlobLedger::sharesConnectionWith()`.
+`findMany()` and `usesConnection()` are public API.
 
 DI wiring: `config/di.php` binds the four contracts above, the three table
 names, `DbRepository`/`DbBlobLedger` by class (the scoped hot-path pair the
@@ -98,7 +104,11 @@ way on 2026-12-26, with `ExactId` and the widening migration in: 903 mutants,
 80 undetected (41 Escaped, 39 Not Covered), 7 timed out, 7 ignored, MSI
 91.07%; after the stalled-read and default-group fixes: 916 mutants, the same
 80 undetected, 11 timed out (the four new ones are the hashing loops spinning
-on a stalled stream once the `throw` is mutated away), MSI 91.20%. The undetected fall into these groups, none of which a test can kill
+on a stalled stream once the `throw` is mutated away), MSI 91.20%; after the
+API freeze (0.5.0, against core's `feat/api-freeze`): 991 mutants, 75
+undetected (40 Escaped, 35 Not Covered), 11 timed out, 5 ignored, MSI 92.39% —
+none of the undetected is in `DedupSettings`, `DuplicateId` or the reworked
+command options. The undetected fall into these groups, none of which a test can kill
 without inventing a scenario the schema or the driver rules out:
 
 | Group | Example | Why no test kills it |
@@ -171,7 +181,9 @@ MSI without any test getting worse.
   `COUNT(*)` subqueries over aliased tables; a new form of it belongs in
   `CrossDatabaseMigrationTest` and `LedgerBatchLookupTest` (MySQL under
   `ANSI_QUOTES`). `DeduplicatingStorage::withProxyUrls()` forwards every
-  constructor argument — a new one added there must be added to the copy too.
+  constructor argument — a new one added there must be added to the copy too —
+  and asks the wrapped facade for core's `ProxyUrlAwareStorageInterface`, never
+  for the concrete `Storage`: an application's decorator in between must work.
 - **There is no `reference_count` column, and adding one would be a
   regression.** A reference *is* a `filestorage_file` row carrying the blob's
   id. A denormalised counter is a second source of truth that can drift from
@@ -194,32 +206,71 @@ MSI without any test getting worse.
   have drifted — that is what `filestorage:verify --deep` exists to find.
   Reserving one number while committing another makes every later add of the
   same content fail on the ledger's size check.
-- **An empty read is the end only at EOF.** Both hashing loops
-  (`DeduplicatingStorage::digestWithinLimit()`, `DeduplicateCommand::digest()`)
-  throw `StoreException` on `''` while `eof()` is false — the rule of core's
-  `Storage::hashWithinLimit()`, written without its `break`: at EOF the loop
-  condition ends the pass, and a `break` there is a mutant no test can tell
-  from `continue`. A stalled source that was
-  taken for the end got its first part hashed, reserved and stored as the
-  whole body. `add()` turns it into `AddException` with nothing written; the
-  command counts the row as failed *before* reserving, so the row keeps its
-  object, hash and size and the run reaches the summary and the cursor. The
-  command's `try` also covers `Upload::fromStream()`: a body that cannot seek
-  is spooled there, and that copy meets the same stall. `StallingStream` in
-  `tests/Support` is a copy of core's double — core's test namespace is not a
-  dependency.
+- **An empty read is the end only at EOF.** Both hashing loops throw on `''`
+  while `eof()` is false — the rule of core's `Storage::hashWithinLimit()`,
+  written without its `break`: at EOF the loop condition ends the pass, and a
+  `break` there is a mutant no test can tell from `continue`. *What* they
+  throw differs on purpose. `DeduplicatingStorage::digestWithinLimit()` reads
+  the client's upload: `UploadFailedException`, which `add()` lets through as
+  it is, like core — not an `AddException`, and nothing is written.
+  `DeduplicateCommand::digest()` reads an object back from a store:
+  `StoreException`, and the row is counted as failed *before* anything is
+  reserved, so it keeps its object, hash and size and the run reaches the
+  summary and the cursor. The command's `try` also covers
+  `Upload::fromStream()`: a body that cannot seek is spooled there, and that
+  copy meets the same stall. `StallingStream` in `tests/Support` is a copy of
+  core's double — core's test namespace is not a dependency.
+- **One source for the deduplication settings: `DedupSettings`.**
+  `config/di.php` builds it from `params[...]['deduplication']` (scope,
+  maxBytes, reservationTtl, deleteGracePeriod) and hands the same object to
+  `DeduplicatingStorageFactory` and `DeduplicateCommand`. The live path and
+  the migration must agree on every one of them, so neither has defaults of
+  its own: the command's `--scope` and `--max-bytes` default to the settings,
+  and `create()` has no size or delay arguments at all — only
+  `(?DedupScope $scope, ?string $storeName, ?string $defaultGroup)`, each null
+  for "what the factory was built with". "No limit" is `maxBytes => null`,
+  nowhere `0`. `DbBlobLedger` has no grace period: `commit()` is handed the
+  date (core's contract), and both callers compute it from the settings.
+  `fromArray()` refuses unknown keys — a misspelt one would silently be the
+  default.
 - **The factory's default group is core's, read from core's params.**
   `config/di.php` passes `params['rasuvaeff/yii3-filestorage']['defaultGroup']`
   to `DeduplicatingStorageFactory` (`?? null`: read alone, as
   `ConfigWiringTest` reads it, core's key is absent and the factory keeps
-  `common`). No params key of this package's own — the deduplication params
-  come in a later breaking wave. `create()` keeps its `string $defaultGroup =
-  'common'` signature (a changed default is a BC break for roave), so "was it
-  passed?" is answered by `func_num_args()`: it is the last parameter, and a
-  named `defaultGroup:` counts as all six. A parameter added after it breaks
-  that rule — add new ones to the constructor instead.
+  `common`).
   `ConfigWiringTest::aGroupLessAddThroughTheDocumentedOverrideLandsInCoresDefaultGroup`
   runs the recipe with both packages' params in one array.
+- **`--limit` and `--max-bytes` are positive whole numbers**, as in core's
+  commands: zero, a negative number and a non-number are an
+  `InvalidOptionException` before a row is read. The rule is a private copy of
+  core's `Command\Numbers`, which is core-internal — do not import it, and do
+  not import `Command\Json` either.
+- **An id that is taken is `FileIdConflictException`, and nothing else is.**
+  `save()`'s fall-through insert catches `IntegrityException` and asks
+  `DuplicateId::caused()`, which reads the driver's own answer: MySQL/MariaDB
+  code 1062 naming `PRIMARY`, PostgreSQL SQLSTATE 23505 naming a `…_pkey`
+  constraint, SQLite code 19 with `UNIQUE constraint failed: <table>.id`. Only
+  identifiers are matched in the message — MySQL and PostgreSQL translate the
+  sentence, never the names. It must not query the database again: on
+  PostgreSQL the failed insert has aborted the surrounding transaction (the
+  ledger's `commit()` runs `save()` inside one). An unknown driver, or
+  anything the class does not recognise, passes through unchanged.
+  `CrossDatabaseMigrationTest::onlyADuplicateIdIsAnIdConflict` feeds it live
+  exceptions on all three servers, inside a transaction too.
+- **`files()` with groups compares the group as bytes, in SQL.** MySQL's and
+  MariaDB's default collations ignore case, and unlike `findMany()` this one
+  cannot be decided in PHP afterwards: a page whose rows were all dropped
+  would look like the end of the table to a caller paging by cursor. So
+  `CAST(group_name AS BINARY) IN (...)` rides beside the plain `IN` on the
+  MySQL driver. An empty list returns before any statement — never every row.
+- **The tenant segment of a content key is 32 hex characters of SHA-256**
+  (`DedupScope::keyFor()`), pinned by value in
+  `theTenantSegmentIsThirtyTwoHexCharactersOfSha256`. Changing it repartitions
+  every pool of every installation: the 0.5.0 change from 16 characters of
+  xxh128 needed an UPGRADE.md step and a second `filestorage:deduplicate` run.
+- **`remove()` names two different outcomes.** A release that fails removed
+  nothing: `FileNotRemovedException`. The row released and the unique object
+  left behind: `RemoveException`. Do not merge them back.
 - **`DeduplicateCommand` lives here, not in core.** It must produce
   byte-identical content keys to the `DeduplicatingStorage` the application
   configured — same `DedupScope`, same scope provider — and it commits through a
@@ -250,7 +301,7 @@ MSI without any test getting worse.
   references the column and a foreign key needs both sides in one collation.
   The price is documented: on those servers two ids differing only in case
   cannot both exist — the insert in `save()` fails on the primary key with
-  `IntegrityException`, which is the contract, not an accident. Blob ids,
+  `FileIdConflictException`, which is the contract, not an accident. Blob ids,
   tokens and hashes are lowercase hex and need none of this.
 - **`description` and `metadata` are `LONGTEXT` on MySQL and MariaDB**
   (`M261226000000WidenFilestorageFileTextColumns`, one `ALTER TABLE` for both,

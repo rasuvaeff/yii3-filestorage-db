@@ -146,8 +146,8 @@ final class SqliteIntegrationTest
 
         $first = $ledger->reserve($blob, SqliteDatabase::HASH, 12, $this->at('00:10'));
         $second = $ledger->reserve($blob, SqliteDatabase::HASH, 12, $this->at('00:10'));
-        $ledger->commit($first, SqliteDatabase::file('a'));
-        $ledger->commit($second, SqliteDatabase::file('b'));
+        $ledger->commit($first, SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
+        $ledger->commit($second, SqliteDatabase::file('b'), SqliteDatabase::graceEnd());
 
         Assert::same($ledger->find($blob)?->referenceCount, 2);
         Assert::same($repository->find('a')?->id, 'a');

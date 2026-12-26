@@ -9,9 +9,12 @@ use Rasuvaeff\PropertyTesting\ArbitraryInterface;
 use Rasuvaeff\PropertyTesting\Classify;
 use Rasuvaeff\PropertyTesting\Gen;
 use Rasuvaeff\PropertyTesting\Property;
+use Rasuvaeff\Yii3Filestorage\Exception\FilestorageException;
 use Rasuvaeff\Yii3Filestorage\File;
+use Rasuvaeff\Yii3Filestorage\Repository\BatchRepositoryInterface;
 use Rasuvaeff\Yii3Filestorage\Store\BlobId;
 use Rasuvaeff\Yii3FilestorageDb\DbRepository;
+use Rasuvaeff\Yii3FilestorageDb\Exception\FileIdConflictException;
 use Rasuvaeff\Yii3FilestorageDb\Exception\InvalidFileRowException;
 use Rasuvaeff\Yii3FilestorageDb\Exception\MissingScopeException;
 use Rasuvaeff\Yii3FilestorageDb\FileTableName;
@@ -25,6 +28,7 @@ use Testo\Expect;
 use Testo\Lifecycle\AfterTest;
 use Testo\Lifecycle\BeforeTest;
 use Testo\Test;
+use Yiisoft\Db\Exception\IntegrityException;
 use Yiisoft\Db\Query\Query;
 
 #[Test]
@@ -489,9 +493,132 @@ final class DbRepositoryTest
         $scoped->save(SqliteDatabase::file('a', originalName: 'mine.txt'));
 
         $scope->switchTo('tenant-b');
-        Expect::exception(\Throwable::class);
+        $refused = null;
 
-        $scoped->save(SqliteDatabase::file('a', originalName: 'theirs.txt'));
+        try {
+            $scoped->save(SqliteDatabase::file('a', originalName: 'theirs.txt'));
+        } catch (FileIdConflictException $e) {
+            $refused = $e;
+        }
+
+        // an exception of this family, with the driver's own beneath it —
+        // and the same one whichever way the id came to be taken
+        Assert::instanceOf($refused, FilestorageException::class);
+        Assert::same(
+            $refused?->getMessage(),
+            'File id "a" is taken: it belongs to a row this repository does not see, or differs from an existing '
+            . 'id only in a way the primary key does not tell apart',
+        );
+        Assert::same($refused?->getCode(), 0);
+        Assert::instanceOf($refused?->getPrevious(), IntegrityException::class);
+
+        $scope->switchTo('tenant-a');
+        Assert::same($scoped->find('a')?->originalName, 'mine.txt');
+    }
+
+    /**
+     * Only a duplicate id is renamed. Another constraint the insert trips over
+     * — here a unique index an application added — stays the driver's
+     * exception: calling it an id conflict would send the caller to change an
+     * id that is not the problem.
+     */
+    public function anotherIntegrityViolationPassesThroughAsTheDriverReportedIt(): void
+    {
+        $this->database->db
+            ->createCommand('CREATE UNIQUE INDEX uq_app_path ON filestorage_file (relative_path)')
+            ->execute();
+        $this->repository->save(SqliteDatabase::file('a', relativePath: 'one/original'));
+        $refused = null;
+
+        try {
+            $this->repository->save(SqliteDatabase::file('b', relativePath: 'one/original'));
+        } catch (\Throwable $e) {
+            $refused = $e;
+        }
+
+        Assert::instanceOf($refused, IntegrityException::class);
+        Assert::string($refused?->getMessage())->contains('filestorage_file.relative_path');
+        Assert::null($this->repository->find('b'));
+    }
+
+    /**
+     * `files()` narrowed to groups: null is every group, a list is exactly
+     * those, and an empty list is no rows at all — never every row, and not
+     * even a statement.
+     */
+    public function filesCanBeNarrowedToGroups(): void
+    {
+        foreach (['a' => 'avatars', 'b' => 'documents', 'c' => 'avatars', 'd' => 'exports'] as $id => $group) {
+            $this->repository->save($this->inGroup($id, $group));
+        }
+        $ids = fn(?array $groups, ?string $after = null, int $limit = 1000): array => array_map(
+            static fn(File $file): string => $file->id,
+            iterator_to_array($this->repository->files($after, $limit, $groups), preserve_keys: false),
+        );
+
+        Assert::same($ids(null), ['a', 'b', 'c', 'd']);
+        Assert::same($ids(['avatars']), ['a', 'c']);
+        Assert::same($ids(['exports', 'avatars', 'avatars']), ['a', 'c', 'd']);
+        Assert::same($ids(['nobody']), []);
+        // the cursor and the limit apply to the narrowed set
+        Assert::same($ids(['avatars', 'exports'], 'a'), ['c', 'd']);
+        Assert::same($ids(['avatars', 'exports'], limit: 2), ['a', 'c']);
+
+        $connection = new InterceptingConnection($this->database->db);
+        $recorder = new StatementRecorder($connection);
+        $repository = new DbRepository($connection);
+
+        Assert::same(iterator_to_array($repository->files(groupNames: []), preserve_keys: false), []);
+        Assert::same($recorder->statements(), []);
+    }
+
+    public function filesNarrowedToGroupsKeepTheTenantPredicate(): void
+    {
+        $scope = new FixedScope('tenant-a');
+        $scoped = new DbRepository($this->database->db, scopes: $scope);
+        $scoped->save($this->inGroup('mine', 'avatars'));
+        $scope->switchTo('tenant-b');
+        $scoped->save($this->inGroup('theirs', 'avatars'));
+
+        $listed = iterator_to_array($scoped->files(groupNames: ['avatars']), preserve_keys: false);
+
+        Assert::same(array_map(static fn(File $file): string => $file->id, $listed), ['theirs']);
+
+        Expect::exception(MissingScopeException::class);
+        $scope->switchTo(null);
+        iterator_to_array($scoped->files(groupNames: ['avatars']), preserve_keys: false);
+    }
+
+    /**
+     * MySQL's and MariaDB's default collations ignore case, so `Media` would
+     * bring the rows of `media` — another group. A binary comparison rides
+     * beside the plain one there; a page filtered in PHP instead could come
+     * back empty and look like the end of the table.
+     */
+    public function onTheMysqlDriverGroupsAreComparedAsBytes(): void
+    {
+        $connection = new InterceptingConnection($this->database->db);
+        $connection->driverName = 'mysql';
+        $recorder = new StatementRecorder($connection);
+        $repository = new DbRepository($connection, scopes: new FixedScope('acme'));
+
+        iterator_to_array($repository->files('a', 5, ['Media', 'docs', 'Media']), preserve_keys: false);
+
+        Assert::same($recorder->statements(), [
+            'SELECT * FROM "filestorage_file" WHERE (("id" > \'a\') AND (("group_name" IN (\'Media\', \'docs\'))'
+            . ' AND (CAST("group_name" AS BINARY) IN (\'Media\', \'docs\')))) AND ("scope_id" = \'acme\')'
+            . ' ORDER BY "id" LIMIT 5',
+        ]);
+    }
+
+    /**
+     * Core's optional batch contract: a list page asks for twenty files in
+     * one call, and a caller checks for the interface before falling back to
+     * `find()`.
+     */
+    public function theRepositoryIsABatchRepository(): void
+    {
+        Assert::instanceOf($this->repository, BatchRepositoryInterface::class);
     }
 
     /**
@@ -816,5 +943,18 @@ final class DbRepositoryTest
         );
 
         $scoped->find('a');
+    }
+
+    private function inGroup(string $id, string $groupName): File
+    {
+        return File::create(
+            id: $id,
+            storeName: 'upload',
+            groupName: $groupName,
+            relativePath: "g/{$id}",
+            originalName: 'a.txt',
+            size: 1,
+            createdAt: new DateTimeImmutable('2026-01-01T00:00:00.000000+00:00'),
+        );
     }
 }

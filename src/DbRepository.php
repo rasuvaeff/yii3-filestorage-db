@@ -6,9 +6,11 @@ namespace Rasuvaeff\Yii3FilestorageDb;
 
 use Override;
 use Rasuvaeff\Yii3Filestorage\File;
+use Rasuvaeff\Yii3Filestorage\Repository\BatchRepositoryInterface;
 use Rasuvaeff\Yii3Filestorage\Repository\FileScopeProviderInterface;
 use Rasuvaeff\Yii3Filestorage\Repository\MaintenanceRepositoryInterface;
 use Rasuvaeff\Yii3Filestorage\Store\BlobId;
+use Rasuvaeff\Yii3FilestorageDb\Exception\FileIdConflictException;
 use Rasuvaeff\Yii3FilestorageDb\Exception\InvalidFileRowException;
 use Rasuvaeff\Yii3FilestorageDb\Exception\MissingScopeException;
 use Yiisoft\Db\Connection\ConnectionInterface;
@@ -42,7 +44,7 @@ use Yiisoft\Db\Query\Query;
  *
  * @api
  */
-final readonly class DbRepository implements MaintenanceRepositoryInterface
+final readonly class DbRepository implements MaintenanceRepositoryInterface, BatchRepositoryInterface
 {
     /**
      * Directories per statement. Each one binds two parameters, and SQLite
@@ -99,6 +101,7 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface
      * @throws InvalidFileRowException
      * @throws MissingScopeException
      */
+    #[Override]
     public function findMany(array $ids): array
     {
         $files = [];
@@ -140,11 +143,17 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface
      * inserted beside it either: the insert fails on the primary key, exactly
      * like a foreign tenant's id.
      *
-     * @param BlobId|null $blob Set only by the ledger, for a row that shares bytes.
+     * @param BlobId|null $blob Internal: the ledger's side of `commit()`, for a
+     *        row that shares bytes. Not part of the contract — application code
+     *        calls `save($file)`, and a blob set by hand is a reference the
+     *        ledger never counted.
      *
-     * @throws IntegrityException The id belongs to a row this repository cannot
-     *         see (another tenant's), or — MySQL and MariaDB — collides with an
-     *         existing id that differs only in case, accents or trailing spaces.
+     * @throws FileIdConflictException The id belongs to a row this repository
+     *         cannot see (another tenant's), or — MySQL and MariaDB — collides
+     *         with an existing id that differs only in case, accents or
+     *         trailing spaces. The existing row is untouched.
+     * @throws IntegrityException Any other integrity violation, as the driver
+     *         reported it.
      * @throws \JsonException
      */
     #[Override]
@@ -188,7 +197,23 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface
             throw $this->missingScope('insert a new row');
         }
 
-        $this->db->createCommand()->insert($this->table, $row)->execute();
+        try {
+            $this->db->createCommand()->insert($this->table, $row)->execute();
+        } catch (IntegrityException $e) {
+            if (!DuplicateId::caused($this->db, $e)) {
+                throw $e;
+            }
+
+            throw new FileIdConflictException(
+                sprintf(
+                    'File id "%s" is taken: it belongs to a row this repository does not see, or differs from an '
+                    . 'existing id only in a way the primary key does not tell apart',
+                    $file->id,
+                ),
+                0,
+                $e,
+            );
+        }
     }
 
     #[Override]
@@ -200,16 +225,32 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface
     }
 
     /**
+     * Scoped like every other statement. `$groupNames` narrows by
+     * `group_name IN (...)`; an empty list is no rows, answered without a
+     * statement — never every row.
+     *
+     * @param list<non-empty-string>|null $groupNames
+     *
      * @return iterable<int, File>
      *
      * @throws InvalidFileRowException
+     * @throws MissingScopeException
      */
     #[Override]
     public function files(
         ?string $afterId = null,
         int $limit = 1000,
+        ?array $groupNames = null,
     ): iterable {
+        if ($groupNames === []) {
+            return;
+        }
+
         $condition = $afterId === null ? [] : ['>', 'id', $afterId];
+        if ($groupNames !== null) {
+            $groups = $this->inGroups($groupNames);
+            $condition = $condition === [] ? $groups : ['and', $condition, $groups];
+        }
         $condition = $this->scoped($condition);
 
         /** @var array<array-key, array<string, mixed>> $rows */
@@ -294,6 +335,8 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface
      * precisely so that a cross-tenant id cannot be used to discover, or
      * decrement, a blob belonging to somebody else.
      *
+     * @internal The ledger's side of `commit()` and `releaseFile()`.
+     *
      * @param non-empty-string $id
      *
      * @return non-empty-string|null
@@ -312,6 +355,8 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface
      * command then reads every row and keys them all into one pool, which is
      * only right when the table really is single-tenant. Scoped like every
      * other statement here.
+     *
+     * @internal Asked by `filestorage:deduplicate` only.
      *
      * @throws MissingScopeException
      */
@@ -347,6 +392,48 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface
             ->one();
 
         return $row;
+    }
+
+    /**
+     * `group_name IN (...)`, compared byte for byte.
+     *
+     * MySQL's and MariaDB's default collations ignore case, so there `Media`
+     * would also bring the rows of `media` — another group, with another
+     * policy. This one cannot be decided in PHP afterwards the way
+     * {@see findMany()} does it: a page whose rows were all dropped there
+     * would look like the end of the table to a caller paging by cursor. So
+     * on the MySQL driver a binary comparison rides beside the plain one,
+     * which is still what an index on `group_name` serves.
+     *
+     * @param non-empty-list<string> $groupNames
+     *
+     * @return array<mixed>
+     */
+    private function inGroups(array $groupNames): array
+    {
+        $groupNames = array_unique($groupNames);
+        $plain = ['in', 'group_name', $groupNames];
+        if ($this->db->getDriverName() !== 'mysql') {
+            return $plain;
+        }
+
+        $parameters = [];
+        foreach ($groupNames as $groupName) {
+            $parameters[':fs_group_' . \count($parameters)] = $groupName;
+        }
+
+        return [
+            'and',
+            $plain,
+            new Expression(
+                sprintf(
+                    'CAST(%s AS BINARY) IN (%s)',
+                    $this->db->getQuoter()->quoteColumnName('group_name'),
+                    implode(', ', array_keys($parameters)),
+                ),
+                $parameters,
+            ),
+        ];
     }
 
     /**

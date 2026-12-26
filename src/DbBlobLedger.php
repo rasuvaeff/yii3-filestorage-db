@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Rasuvaeff\Yii3FilestorageDb;
 
 use Closure;
-use DateInterval;
 use DateTimeImmutable;
 use Override;
 use Psr\Clock\ClockInterface;
@@ -59,9 +58,9 @@ use Yiisoft\Db\Transaction\TransactionInterface;
  *
  * **Lookups batch.** It implements core's optional
  * {@see BlobLedgerBatchLookupInterface}: `filestorage:gc` asks about every
- * object of a quarantine page in one call, answered by one statement per
- * {@see self::FIND_MANY_CHUNK} blobs — rows and both counts together — instead
- * of three statements per blob.
+ * object of a quarantine page in one call, answered by one statement per 500
+ * blobs — rows and both counts together — instead of three statements per
+ * blob.
  *
  * There is no reference counter. A reference *is* a `filestorage_file` row
  * carrying this blob's id, and the guards ask `NOT EXISTS`. A counter would be
@@ -77,19 +76,12 @@ final readonly class DbBlobLedger implements BlobLedgerBatchLookupInterface
      * is split, so no driver meets an unbounded `IN` list (SQLite before 3.32
      * allows 999 bound parameters).
      */
-    public const int FIND_MANY_CHUNK = 500;
+    private const int FIND_MANY_CHUNK = 500;
 
     private string $files;
     private string $blobs;
     private string $reservations;
 
-    /**
-     * @param DateInterval $deleteGracePeriod How long a blob that `commit()`
-     *        repointed a row away from waits before a collector may take it —
-     *        readers may still hold its old path. Must be positive.
-     *
-     * @throws \InvalidArgumentException When the grace period is not positive.
-     */
     public function __construct(
         private ConnectionInterface $db,
         private DbRepository $repository,
@@ -97,9 +89,7 @@ final readonly class DbBlobLedger implements BlobLedgerBatchLookupInterface
         FileTableName $fileTable = new FileTableName(),
         BlobTableName $blobTable = new BlobTableName(),
         BlobReservationTableName $reservationTable = new BlobReservationTableName(),
-        private DateInterval $deleteGracePeriod = new DateInterval('PT1H'),
     ) {
-        PositiveInterval::require($deleteGracePeriod, 'deleteGracePeriod');
         $this->files = $fileTable->value;
         $this->blobs = $blobTable->value;
         $this->reservations = $reservationTable->value;
@@ -112,6 +102,8 @@ final readonly class DbBlobLedger implements BlobLedgerBatchLookupInterface
      * which is only true if both speak to the same connection object. Two
      * connections to the same database look identical in every test and are
      * two transactions in production.
+     *
+     * @internal Asked by {@see DeduplicatingStorageFactory}.
      */
     public function sharesConnectionWith(DbRepository $repository): bool
     {
@@ -157,7 +149,7 @@ final readonly class DbBlobLedger implements BlobLedgerBatchLookupInterface
     }
 
     #[Override]
-    public function commit(BlobReservation $reservation, File $file): void
+    public function commit(BlobReservation $reservation, File $file, DateTimeImmutable $deleteAfter): void
     {
         $id = BlobRowId::for($reservation->blob);
 
@@ -170,7 +162,7 @@ final readonly class DbBlobLedger implements BlobLedgerBatchLookupInterface
             );
         }
 
-        $this->transaction(function () use ($id, $reservation, $file): void {
+        $this->transaction(function () use ($id, $reservation, $file, $deleteAfter): void {
             $released = $this->db->createCommand()
                 ->delete($this->reservations, ['token' => $reservation->token->value, 'blob_id' => $id])
                 ->execute();
@@ -242,7 +234,7 @@ final readonly class DbBlobLedger implements BlobLedgerBatchLookupInterface
             }
 
             if ($previous !== null && $previous !== $id) {
-                $this->scheduleIfUnused($previous, $this->clock->now()->add($this->deleteGracePeriod));
+                $this->scheduleIfUnused($previous, $deleteAfter);
             }
         });
     }

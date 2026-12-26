@@ -26,6 +26,7 @@ final readonly class FaultyLedger implements BlobLedgerInterface
         private bool $commit = false,
         private bool $release = false,
         private bool $find = false,
+        private bool $releaseFile = false,
     ) {}
 
     #[Override]
@@ -35,13 +36,13 @@ final readonly class FaultyLedger implements BlobLedgerInterface
     }
 
     #[Override]
-    public function commit(BlobReservation $reservation, File $file): void
+    public function commit(BlobReservation $reservation, File $file, DateTimeImmutable $deleteAfter): void
     {
         if ($this->commit) {
             throw new \RuntimeException('commit failed');
         }
 
-        $this->inner->commit($reservation, $file);
+        $this->inner->commit($reservation, $file, $deleteAfter);
     }
 
     #[Override]
@@ -57,6 +58,10 @@ final readonly class FaultyLedger implements BlobLedgerInterface
     #[Override]
     public function releaseFile(string $fileId, DateTimeImmutable $deleteAfter): bool
     {
+        if ($this->releaseFile) {
+            throw new \RuntimeException('releaseFile failed');
+        }
+
         return $this->inner->releaseFile($fileId, $deleteAfter);
     }
 

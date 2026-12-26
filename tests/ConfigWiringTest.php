@@ -8,13 +8,15 @@ use DateTimeImmutable;
 use Nyholm\Psr7\Factory\Psr17Factory;
 use Psr\Clock\ClockInterface;
 use Psr\Http\Message\StreamFactoryInterface;
-use Rasuvaeff\Yii3Filestorage\Exception\RemoveException;
+use Rasuvaeff\Yii3Filestorage\Exception\FileNotRemovedException;
+use Rasuvaeff\Yii3Filestorage\Exception\InvalidConfigException;
 use Rasuvaeff\Yii3Filestorage\Repository\FileScopeProviderInterface;
 use Rasuvaeff\Yii3Filestorage\Repository\MaintenanceRepositoryInterface;
 use Rasuvaeff\Yii3Filestorage\Repository\RepositoryInterface;
 use Rasuvaeff\Yii3Filestorage\Repository\ScopedFileResolverInterface;
 use Rasuvaeff\Yii3Filestorage\Storage;
 use Rasuvaeff\Yii3Filestorage\StorageInterface;
+use Rasuvaeff\Yii3Filestorage\Store\BlobId;
 use Rasuvaeff\Yii3Filestorage\Store\BlobLedgerInterface;
 use Rasuvaeff\Yii3Filestorage\Store\StoreInterface;
 use Rasuvaeff\Yii3Filestorage\Store\StoreRegistry;
@@ -29,17 +31,20 @@ use Rasuvaeff\Yii3FilestorageDb\DbScopedFileResolver;
 use Rasuvaeff\Yii3FilestorageDb\DeduplicatingStorage;
 use Rasuvaeff\Yii3FilestorageDb\DeduplicatingStorageFactory;
 use Rasuvaeff\Yii3FilestorageDb\DedupScope;
+use Rasuvaeff\Yii3FilestorageDb\DedupSettings;
 use Rasuvaeff\Yii3FilestorageDb\Exception\MissingScopeException;
 use Rasuvaeff\Yii3FilestorageDb\FileTableName;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\ContentAddressableInMemoryStore;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\FixedScope;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\SqliteDatabase;
+use Symfony\Component\Console\Tester\CommandTester;
 use Testo\Assert;
 use Testo\Codecov\CoversNothing;
 use Testo\Lifecycle\AfterTest;
 use Testo\Lifecycle\BeforeTest;
 use Testo\Test;
 use Yiisoft\Db\Connection\ConnectionInterface;
+use Yiisoft\Di\BuildingException;
 use Yiisoft\Di\Container;
 use Yiisoft\Di\ContainerConfig;
 use Yiisoft\Test\Support\Clock\StaticClock;
@@ -117,7 +122,7 @@ final class ConfigWiringTest
             12,
             new DateTimeImmutable('2026-01-01T00:10:00.000000+00:00'),
         );
-        $ledger->commit($reservation, SqliteDatabase::file('a'));
+        $ledger->commit($reservation, SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
 
         Assert::same($container->get(RepositoryInterface::class)->find('a')?->id, 'a');
         Assert::same($ledger->find($blob)?->referenceCount, 1);
@@ -156,7 +161,7 @@ final class ConfigWiringTest
                     inner: new InMemoryStore(name: 'upload', streamFactory: $streams),
                 ),
                 StorageInterface::class => static fn(DeduplicatingStorageFactory $factory): StorageInterface
-                    => $factory->create(scope: DedupScope::TenantGroup),
+                    => $factory->create(),
             ],
             core: true,
         );
@@ -234,13 +239,82 @@ final class ConfigWiringTest
     }
 
     /**
+     * One source for the deduplication settings: the `deduplication` params.
+     * The live path and `filestorage:deduplicate` are handed the same object,
+     * so the command's defaults cannot differ from what uploads are keyed and
+     * capped with — they used to be `create()` arguments on one side and
+     * option defaults on the other.
+     */
+    public function theDeduplicationParamsReachTheStorageAndTheCommand(): void
+    {
+        $container = $this->deduplicatingContainer(coreParams: [], params: [
+            'deduplication' => ['scope' => 'global', 'maxBytes' => 5, 'deleteGracePeriod' => 'PT2H'],
+        ]);
+        $settings = $container->get(DedupSettings::class);
+        $storage = $container->get(StorageInterface::class);
+        $http = $container->get(StreamFactoryInterface::class);
+
+        Assert::same($settings->scope, DedupScope::Global);
+        Assert::same($settings->maxBytes, 5);
+        // a key left out of the params keeps its default
+        Assert::same($settings->reservationTtl->i, 15);
+
+        $shared = $storage->add(Upload::fromStream($http->createStream('hello'), 'a.txt', $http));
+        $unique = $storage->add(Upload::fromStream($http->createStream('hello!'), 'b.txt', $http));
+        Assert::true(str_starts_with($shared->relativePath, 'sha/'));
+        Assert::string($shared->relativePath)->notContains('shared');
+        Assert::false(str_starts_with($unique->relativePath, 'sha/'));
+
+        // the command, without an option: the same scope and the same cap
+        $tester = new CommandTester($container->get(DeduplicateCommand::class));
+        $tester->execute([]);
+        $display = (string) preg_replace('/\s+/', ' ', $tester->getDisplay());
+
+        Assert::string($display)->contains('Scope global,');
+        Assert::string($display)->contains(sprintf('skipping %s: 6 bytes is over --max-bytes', $unique->id));
+        Assert::string($display)->contains('Would migrate 0 of 2 rows; 1 already shared, 1 skipped, 0 failed.');
+
+        // and the grace period: removed at 00:00, collectable two hours later
+        Assert::true($storage->remove($shared->id));
+        Assert::same(
+            $container->get(BlobLedgerInterface::class)
+                ->find(BlobId::create('upload', $shared->relativePath))?->deleteAfter?->format('H:i'),
+            '02:00',
+        );
+    }
+
+    /**
+     * A setting nobody could have meant fails where it is resolved, naming
+     * the key — not somewhere inside the first upload.
+     */
+    public function aBadDeduplicationSettingIsRefusedByName(): void
+    {
+        $container = $this->container(params: ['deduplication' => ['maxBytes' => 0]]);
+        $cause = null;
+
+        try {
+            $container->get(DedupSettings::class);
+        } catch (BuildingException $e) {
+            // the container's own wrapper; what it wraps is the refusal
+            $cause = $e->getPrevious();
+        }
+
+        Assert::instanceOf($cause, InvalidConfigException::class);
+        Assert::same(
+            $cause?->getMessage(),
+            'deduplication.maxBytes must be a positive whole number of bytes, or null for no limit',
+        );
+    }
+
+    /**
      * The documented application override on top of core's definitions, with
      * a store that can put-if-absent.
      *
      * @param array<string, mixed>|null $coreParams
      * @param (\Closure(DeduplicatingStorageFactory): StorageInterface)|null $create
+     * @param array<string, mixed> $params
      */
-    private function deduplicatingContainer(?array $coreParams, ?\Closure $create = null): Container
+    private function deduplicatingContainer(?array $coreParams, ?\Closure $create = null, array $params = []): Container
     {
         return $this->container(
             extra: [
@@ -250,8 +324,9 @@ final class ConfigWiringTest
                     inner: new InMemoryStore(name: 'upload', streamFactory: $streams),
                 ),
                 StorageInterface::class => $create ?? static fn(DeduplicatingStorageFactory $factory): StorageInterface
-                    => $factory->create(scope: DedupScope::TenantGroup),
+                    => $factory->create(),
             ],
+            params: $params,
             core: true,
             coreParams: $coreParams,
         );
@@ -370,7 +445,7 @@ final class ConfigWiringTest
 
         try {
             $container->get(DeduplicatingStorageFactory::class)->create()->remove('a');
-        } catch (RemoveException $e) {
+        } catch (FileNotRemovedException $e) {
             $removed = $e->getPrevious();
         }
         Assert::instanceOf($removed, MissingScopeException::class);
@@ -425,7 +500,9 @@ final class ConfigWiringTest
     {
         $own = $this->params()['rasuvaeff/yii3-filestorage-db'];
 
-        foreach (['fileTable', 'blobTable', 'blobReservationTable', 'tablePrefix', 'globalMaintenanceAccess'] as $key) {
+        foreach (
+            ['fileTable', 'blobTable', 'blobReservationTable', 'tablePrefix', 'globalMaintenanceAccess', 'deduplication'] as $key
+        ) {
             Assert::true(\array_key_exists($key, $own), "params is missing \"{$key}\"");
         }
     }

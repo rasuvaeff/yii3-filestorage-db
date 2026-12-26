@@ -60,8 +60,8 @@ echo "reserved: {$ledger->find($blob)?->reservationCount} claims, "
 
 // 2. Bytes are published once, then each writer commits its own row. The file
 //    row and the reference land in one transaction.
-$ledger->commit($alice, $row('alice'));
-$ledger->commit($bob, $row('bob'));
+$ledger->commit($alice, $row('alice'), $at('01:00'));
+$ledger->commit($bob, $row('bob'), $at('01:00'));
 echo "committed: {$ledger->find($blob)?->referenceCount} references, "
     . "state {$ledger->find($blob)?->state->value}\n";
 

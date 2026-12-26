@@ -16,5 +16,5 @@ php examples/store-in-sqlite.php
 
 The scripts use `yiisoft/db-sqlite`, `nyholm/psr7` and `yiisoft/test-support`
 because all three are development dependencies of this package. Any
-`yiisoft/db` driver, any PSR-17 implementation and any PSR-20 clock work; the
-package never names one.
+PSR-17 implementation and any PSR-20 clock work; the database is one of the
+supported ones — SQLite, MySQL, MariaDB or PostgreSQL.

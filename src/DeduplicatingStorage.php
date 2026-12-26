@@ -4,16 +4,16 @@ declare(strict_types=1);
 
 namespace Rasuvaeff\Yii3FilestorageDb;
 
-use DateInterval;
 use DateTimeImmutable;
 use Override;
 use Psr\Clock\ClockInterface;
 use Psr\Http\Message\StreamInterface;
 use Rasuvaeff\Yii3Filestorage\Exception\AddException;
 use Rasuvaeff\Yii3Filestorage\Exception\BlobBusyException;
+use Rasuvaeff\Yii3Filestorage\Exception\FileNotRemovedException;
 use Rasuvaeff\Yii3Filestorage\Exception\InvalidConfigException;
 use Rasuvaeff\Yii3Filestorage\Exception\RemoveException;
-use Rasuvaeff\Yii3Filestorage\Exception\StoreException;
+use Rasuvaeff\Yii3Filestorage\Exception\UploadFailedException;
 use Rasuvaeff\Yii3Filestorage\Exception\UploadSizeException;
 use Rasuvaeff\Yii3Filestorage\File;
 use Rasuvaeff\Yii3Filestorage\Id\IdGeneratorInterface;
@@ -22,7 +22,6 @@ use Rasuvaeff\Yii3Filestorage\Mime\MimeTypeDetectorInterface;
 use Rasuvaeff\Yii3Filestorage\Path\ContentAddressedKeyGeneratorInterface;
 use Rasuvaeff\Yii3Filestorage\Policy\PolicyRegistry;
 use Rasuvaeff\Yii3Filestorage\Repository\FileScopeProviderInterface;
-use Rasuvaeff\Yii3Filestorage\Storage;
 use Rasuvaeff\Yii3Filestorage\StorageInterface;
 use Rasuvaeff\Yii3Filestorage\Store\BlobId;
 use Rasuvaeff\Yii3Filestorage\Store\BlobLedgerInterface;
@@ -30,6 +29,7 @@ use Rasuvaeff\Yii3Filestorage\Store\ContentAddressableStoreInterface;
 use Rasuvaeff\Yii3Filestorage\Store\StoredObjectId;
 use Rasuvaeff\Yii3Filestorage\Store\StoreRegistry;
 use Rasuvaeff\Yii3Filestorage\Upload;
+use Rasuvaeff\Yii3Filestorage\Url\ProxyUrlAwareStorageInterface;
 use Rasuvaeff\Yii3Filestorage\Url\ProxyUrlGeneratorInterface;
 use Rasuvaeff\Yii3FilestorageDb\Exception\MissingScopeException;
 use Throwable;
@@ -46,7 +46,7 @@ use Throwable;
  *
  * 1. **Hash first, within a limit.** The content key *is* the hash, so it
  *    cannot be chosen before the whole body has been read. Above
- *    `dedupMaxBytes` the upload takes the ordinary unique path instead — an
+ *    the configured `maxBytes` the upload takes the ordinary unique path instead — an
  *    unbounded second read of a multi-gigabyte upload is not a trade worth
  *    making for a deduplication that may not hit.
  * 2. **Reserve.** The ledger row is created or joined *before* any bytes are
@@ -67,7 +67,7 @@ use Throwable;
  *
  * @api
  */
-final readonly class DeduplicatingStorage implements StorageInterface
+final readonly class DeduplicatingStorage implements ProxyUrlAwareStorageInterface
 {
     private const int CHUNK = 262_144;
     private const string NAME_PATTERN = '/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z/';
@@ -75,22 +75,17 @@ final readonly class DeduplicatingStorage implements StorageInterface
     /**
      * @param StorageInterface $unique The base facade. Handles everything this
      *        class does not share: reads, URLs, and uploads too large to hash.
-     * @param int $dedupMaxBytes Above this an upload is stored uniquely. Zero
-     *        would mean "hash everything", which is why it is not the default.
-     * @param DateInterval $reservationTtl How long an uncommitted write keeps
-     *        the blob alive. Long enough for the slowest upload you accept.
-     *        Must be positive.
-     * @param DateInterval $deleteGracePeriod How long an unreferenced blob
-     *        waits before a collector may take it. Must be positive: the join
-     *        of a blob that is losing its last reference is only safe against
-     *        a concurrent claim while the two are apart in time.
-     *
+     * @param DedupSettings $settings The sharing boundary, the size above
+     *        which an upload is stored uniquely, and the two delays the ledger
+     *        protocol rests on. `filestorage:deduplicate` has to run with the
+     *        same ones, which is why they travel as one object.
+     * @param string $defaultGroup The group an `add()` without one goes to. The base facade's, or group-less uploads change group
+     *        and policy when deduplication is switched on.
      * @param StoreRegistry|null $stores Where `remove()` deletes the object
      *        of a unique-path row. Without it only rows in this class's own
      *        store get their bytes deleted; the others are left to
      *        `filestorage:gc --orphans`.
      *
-     * @throws \InvalidArgumentException When an interval is not positive.
      * @throws InvalidConfigException When the key generator's keys do not fit
      *         the store's layout, or — with a scope provider bound and a scope
      *         other than `Global` — leave the tenant out. Checked here, not
@@ -107,39 +102,36 @@ final readonly class DeduplicatingStorage implements StorageInterface
         private IdGeneratorInterface $idGenerator,
         private PolicyRegistry $policies,
         private ClockInterface $clock,
-        private DedupScope $scope = DedupScope::TenantGroup,
-        private int $dedupMaxBytes = 104_857_600,
-        private DateInterval $reservationTtl = new DateInterval('PT15M'),
-        private DateInterval $deleteGracePeriod = new DateInterval('PT1H'),
+        private DedupSettings $settings = new DedupSettings(),
         private string $defaultGroup = 'common',
         private ?FileScopeProviderInterface $scopes = null,
         private ExtensionMap $extensions = new ExtensionMap(),
         private ?StoreRegistry $stores = null,
     ) {
-        PositiveInterval::require($reservationTtl, 'reservationTtl');
-        PositiveInterval::require($deleteGracePeriod, 'deleteGracePeriod');
-        ContentKeyCheck::assert($keys, $store, $scope, tenantBound: $scopes !== null);
+        ContentKeyCheck::assert($keys, $store, $settings->scope, tenantBound: $scopes !== null);
     }
 
     /**
      * The same decorator over a base facade minting proxy URLs through another
-     * generator — core's {@see Storage::withProxyUrls()}, reachable when
-     * `StorageInterface` resolves to this class. A link minted outside the
-     * tenant's request (queue job, mail) needs one pinned to the file's tenant,
-     * e.g. `-web`'s `HmacProxyUrlGenerator::forScope($tenantId)`. The ledger,
-     * the store and every other collaborator are shared with this instance.
+     * generator. A link minted outside the tenant's request (queue job, mail)
+     * needs one pinned to the file's tenant, e.g. `-web`'s
+     * `HmacProxyUrlGenerator::forScope($tenantId)`. The call is handed on to
+     * the wrapped facade, so it works through any stack of decorators that
+     * implement {@see ProxyUrlAwareStorageInterface}; the ledger, the store
+     * and every other collaborator are shared with this instance.
      *
-     * @throws InvalidConfigException When the wrapped facade is neither core's
-     *         `Storage` nor another `DeduplicatingStorage`: it cannot swap its
-     *         generator, and minting through the unpinned one would hand out a
-     *         link that answers 404 — so it is refused by name instead.
+     * @throws InvalidConfigException When the wrapped facade does not
+     *         implement {@see ProxyUrlAwareStorageInterface}: it cannot swap
+     *         its generator, and minting through the unpinned one would hand
+     *         out a link that answers 404 — so it is refused by name instead.
      */
+    #[Override]
     public function withProxyUrls(?ProxyUrlGeneratorInterface $proxyUrls): self
     {
-        if (!$this->unique instanceof Storage && !$this->unique instanceof self) {
+        if (!$this->unique instanceof ProxyUrlAwareStorageInterface) {
             throw new InvalidConfigException(
-                'withProxyUrls() needs the wrapped facade to be ' . Storage::class . ' or another '
-                . self::class . '; ' . $this->unique::class . ' cannot change its proxy URL generator',
+                'withProxyUrls() needs the wrapped facade to implement ' . ProxyUrlAwareStorageInterface::class
+                . '; ' . $this->unique::class . ' cannot change its proxy URL generator',
             );
         }
 
@@ -152,10 +144,7 @@ final readonly class DeduplicatingStorage implements StorageInterface
             idGenerator: $this->idGenerator,
             policies: $this->policies,
             clock: $this->clock,
-            scope: $this->scope,
-            dedupMaxBytes: $this->dedupMaxBytes,
-            reservationTtl: $this->reservationTtl,
-            deleteGracePeriod: $this->deleteGracePeriod,
+            settings: $this->settings,
             defaultGroup: $this->defaultGroup,
             scopes: $this->scopes,
             extensions: $this->extensions,
@@ -190,12 +179,14 @@ final readonly class DeduplicatingStorage implements StorageInterface
 
         try {
             $digest = $this->digestWithinLimit($upload, $policy->maxBytes);
-        } catch (UploadSizeException $e) {
+        } catch (UploadSizeException|UploadFailedException $e) {
+            // the upload's own failures, as the base facade reports them: a
+            // body over the limit, or one that stopped before its end
             throw $e;
         } catch (Throwable $e) {
-            // A body that cannot be read to the end, or rewound after it was,
-            // is this add failing — and `add()` promises AddException for
-            // that, not the stream's own exception.
+            // A stream that throws while it is read, or cannot be rewound
+            // after it was, is this add failing — and `add()` promises
+            // AddException for that, not the stream's own exception.
             throw new AddException('Failed to read the upload while hashing it', 0, $e);
         }
 
@@ -214,7 +205,7 @@ final readonly class DeduplicatingStorage implements StorageInterface
             // Positional on purpose: the generator is an injected interface, and
             // PHP binds named arguments to the implementation's parameter names.
             $this->keys->generate(
-                $this->scope->keyFor($groupName, $scopeId),
+                $this->settings->scope->keyFor($groupName, $scopeId),
                 $hash,
                 // what the base facade would name the same file — and what
                 // `filestorage:deduplicate` derives from the type the row records
@@ -240,9 +231,10 @@ final readonly class DeduplicatingStorage implements StorageInterface
     {
         try {
             $file = $this->unique->find($id);
-            $released = $this->ledger->releaseFile($id, $this->clock->now()->add($this->deleteGracePeriod));
+            $released = $this->ledger->releaseFile($id, $this->clock->now()->add($this->settings->deleteGracePeriod));
         } catch (Throwable $e) {
-            throw new RemoveException("Failed to release file \"{$id}\"", 0, $e);
+            // nothing was removed: the row and its bytes are both still there
+            throw new FileNotRemovedException("Failed to release file \"{$id}\"", 0, $e);
         }
 
         if (!$released || !$file instanceof File) {
@@ -350,6 +342,7 @@ final readonly class DeduplicatingStorage implements StorageInterface
      *        there while committing the real size makes every later add of the
      *        same content fail on the ledger's size check.
      * @param non-empty-string $groupName
+     * @param non-empty-string|null $mimeType
      * @param array<array-key, mixed> $metadata Narrowed by `File::create()`, which validates it.
      */
     private function share(
@@ -394,11 +387,16 @@ final readonly class DeduplicatingStorage implements StorageInterface
             blob: $blob,
             contentHash: $hash,
             size: $size,
-            expiresAt: $now->add($this->reservationTtl),
+            expiresAt: $now->add($this->settings->reservationTtl),
         );
 
         try {
-            $result = $this->store->putIfAbsent($upload, new StoredObjectId($blob->relativePath()), $maxBytes);
+            $result = $this->store->putIfAbsent(
+                $upload,
+                new StoredObjectId($blob->relativePath()),
+                $mimeType,
+                $maxBytes,
+            );
 
             $file = $result->relativePath === $draft->relativePath && $result->externalId === null
                 ? $draft
@@ -417,7 +415,9 @@ final readonly class DeduplicatingStorage implements StorageInterface
                     metadata: $draft->metadata,
                 );
 
-            $this->ledger->commit($reservation, $file);
+            // a new id has no row to leave a blob behind; the date is for
+            // an id generator that hands out one already in use
+            $this->ledger->commit($reservation, $file, $now->add($this->settings->deleteGracePeriod));
         } catch (Throwable $e) {
             // Releasing, never deleting. The bytes at this content key may
             // belong to a writer that committed a microsecond ago, and the
@@ -428,7 +428,7 @@ final readonly class DeduplicatingStorage implements StorageInterface
             // on the very snapshot conflict the commit did. The reservation
             // expires on its own, and `filestorage:gc` sweeps it then.
             try {
-                $this->ledger->release($reservation, $this->clock->now()->add($this->deleteGracePeriod));
+                $this->ledger->release($reservation, $this->clock->now()->add($this->settings->deleteGracePeriod));
             } catch (Throwable) {
             }
 
@@ -446,7 +446,7 @@ final readonly class DeduplicatingStorage implements StorageInterface
      *
      * Also stops at the group's `maxBytes`, with the exception the base facade
      * throws for it: a body that declares no length passes the policy check
-     * unmeasured, and the policy limit is usually far below `dedupMaxBytes`.
+     * unmeasured, and the policy limit is usually far below the dedup cap.
      *
      * Stops at the limit rather than hashing to the end and then discarding
      * the answer: the point of the cap is not to read the tail at all. The size
@@ -455,13 +455,14 @@ final readonly class DeduplicatingStorage implements StorageInterface
      *
      * @return array{non-empty-string, int<0, max>}|null
      *
-     * @throws StoreException When a read returns nothing before the end.
+     * @throws UploadFailedException When a read returns nothing before the end.
      * @throws UploadSizeException
      */
     private function digestWithinLimit(Upload $upload, int $maxBytes): ?array
     {
         $declared = $upload->size();
-        if ($declared !== null && $declared > $this->dedupMaxBytes) {
+        $cap = $this->settings->maxBytes;
+        if ($cap !== null && $declared !== null && $declared > $cap) {
             return null;
         }
 
@@ -476,14 +477,14 @@ final readonly class DeduplicatingStorage implements StorageInterface
             // source: taking it for the end would hash, reserve and store the
             // part that arrived as if it were the whole upload.
             if ($chunk === '' && !$stream->eof()) {
-                throw new StoreException('Could not hash upload: the stream returned no bytes before EOF');
+                throw new UploadFailedException('Could not hash upload: the stream returned no bytes before EOF');
             }
 
             $read += \strlen($chunk);
             if ($maxBytes > 0 && $read > $maxBytes) {
                 throw new UploadSizeException("Upload exceeds the {$maxBytes} byte limit for this group");
             }
-            if ($read > $this->dedupMaxBytes) {
+            if ($cap !== null && $read > $cap) {
                 $stream->rewind();
 
                 return null;

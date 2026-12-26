@@ -22,6 +22,7 @@ use Rasuvaeff\Yii3FilestorageDb\Command\DeduplicateCommand;
 use Rasuvaeff\Yii3FilestorageDb\DbBlobLedger;
 use Rasuvaeff\Yii3FilestorageDb\DbRepository;
 use Rasuvaeff\Yii3FilestorageDb\DbScopedFileResolver;
+use Rasuvaeff\Yii3FilestorageDb\DedupSettings;
 use Rasuvaeff\Yii3FilestorageDb\DeduplicatingStorageFactory;
 use Rasuvaeff\Yii3FilestorageDb\FileTableName;
 use Yiisoft\Db\Connection\ConnectionInterface;
@@ -141,6 +142,15 @@ return [
         )
         : $ledger,
 
+    // One object for everything that deduplicates. The live path and
+    // filestorage:deduplicate must agree on the scope, the size cap and both
+    // delays, so neither has defaults of its own to drift from the other's.
+    // `?? []`: read without the key (an application that replaced this
+    // package's whole params block), the defaults are the ones shipped.
+    DedupSettings::class => static fn (): DedupSettings => DedupSettings::fromArray(
+        (array) ($params['rasuvaeff/yii3-filestorage-db']['deduplication'] ?? []),
+    ),
+
     // The factory is bound; the deduplicating facade is not. Replacing
     // StorageInterface is the application's call and the application's only —
     // core binds that key, and a second vendor package claiming it is the
@@ -148,7 +158,7 @@ return [
     // that wants sharing writes, in its own config:
     //
     //     StorageInterface::class => static fn (DeduplicatingStorageFactory $f)
-    //         => $f->create(scope: DedupScope::TenantGroup),
+    //         => $f->create(),
     //
     // Which is why the base facade below is asked for as `Storage`, core's
     // concrete id, and not as `StorageInterface`. The application above has
@@ -167,6 +177,7 @@ return [
         PolicyRegistry $policies,
         ClockInterface $clock,
         ExtensionMap $extensions,
+        DedupSettings $settings,
         ?FileScopeProviderInterface $scopes = null,
         ?ContentAddressedKeyGeneratorInterface $keys = null,
     ): DeduplicatingStorageFactory => new DeduplicatingStorageFactory(
@@ -182,6 +193,7 @@ return [
         keys: $keys,
         extensions: $extensions,
         defaultGroup: $defaultGroup,
+        settings: $settings,
     ),
 
     // The migration for existing data. It lives here rather than in core
@@ -197,6 +209,7 @@ return [
         StreamFactoryInterface $streams,
         ClockInterface $clock,
         ExtensionMap $extensions,
+        DedupSettings $settings,
         ?FileScopeProviderInterface $scopes = null,
         ?ContentAddressedKeyGeneratorInterface $keys = null,
     ): DeduplicateCommand => new DeduplicateCommand(
@@ -208,5 +221,6 @@ return [
         scopes: $scopes,
         keys: $keys,
         extensions: $extensions,
+        settings: $settings,
     ),
 ];
