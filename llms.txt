@@ -1,7 +1,7 @@
 # rasuvaeff/yii3-filestorage-db
 
 Database metadata backend for `rasuvaeff/yii3-filestorage`. Namespace
-`Rasuvaeff\Yii3FilestorageDb\`. PHP 8.3–8.5, `rasuvaeff/yii3-filestorage` ^0.11,
+`Rasuvaeff\Yii3FilestorageDb\`. PHP 8.3–8.5, `rasuvaeff/yii3-filestorage` ^1.0,
 `yiisoft/db` ^2.0, `yiisoft/db-migration` ^2.1.
 
 Supported databases, a closed list: SQLite, MySQL 8.0.17+, MariaDB 10.4+,
@@ -296,7 +296,7 @@ Before 0.5.0 it was 16 characters of xxh128 — see UPGRADE.md.
 
 Not provided: keys without the tenant for a multi-tenant installation (the
 prefixed `FlatSha256KeyGenerator` is single-tenant), a `filestorage:adopt`
-command (planned).
+command (with known hashes and sizes, `reserve()` + `commit()` registers objects in place).
 
 `DedupScope`: `TenantGroup` (default, the only one safe for untrusted tenants),
 `Tenant`, `Global`. Global discloses content existence across tenants through

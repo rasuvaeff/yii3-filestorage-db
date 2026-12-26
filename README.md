@@ -20,7 +20,7 @@ switch off, and the ledger that makes deduplicated bytes safe to delete.
 
 - PHP 8.3+
 - `ext-json`
-- `rasuvaeff/yii3-filestorage` ^0.11
+- `rasuvaeff/yii3-filestorage` ^1.0
 - `yiisoft/db` ^2.0 and the driver of one of the supported databases
 - `symfony/console` ^6.4 || ^7.0 || ^8.0, `psr/http-factory` ^1.0 and
   `psr/http-message` ^2.0 — for `filestorage:deduplicate`, which reads objects
@@ -492,7 +492,7 @@ an orphan for `filestorage:gc --orphans`.
 | Expectation | Reality | Instead |
 |---|---|---|
 | Existing `blobs/ab/cd/<sha>.<ext>` addresses kept by a multi-tenant installation | `new FlatSha256KeyGenerator(prefix: 'blobs')` replaces the `sha/<tenant>/<group>` prefix, and with it the tenant — refused under a bound provider unless the scope is `Global` | Single-tenant (no provider bound): the prefixed generator with `FlatSiblingLayout`. Otherwise a generator that keeps the tenant in the key |
-| Adopting objects already at their content key without copying | There is no `filestorage:adopt`; `filestorage:deduplicate` reads, hashes and re-publishes every row | Planned. Until then, `filestorage:deduplicate` |
+| Adopting objects already at their content key without copying | There is no `filestorage:adopt`; `filestorage:deduplicate` reads, hashes and re-publishes every row | `filestorage:deduplicate`; or a command of your own over `BlobLedgerInterface` — `reserve()`, then `commit()` with the row — when the SHA-256 and the size of every object are already known |
 | Equal bytes shared across groups | The default `TenantGroup` puts the group into the key | `DedupScope::Global` (or `Tenant`), see below |
 
 ### How widely bytes are shared

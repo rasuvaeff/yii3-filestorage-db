@@ -21,7 +21,7 @@ scope, который нельзя отключить ни из одного к�
 
 - PHP 8.3+
 - `ext-json`
-- `rasuvaeff/yii3-filestorage` ^0.11
+- `rasuvaeff/yii3-filestorage` ^1.0
 - `yiisoft/db` ^2.0 и драйвер одной из поддерживаемых баз данных
 - `symfony/console` ^6.4 || ^7.0 || ^8.0, `psr/http-factory` ^1.0 и
   `psr/http-message` ^2.0 — для `filestorage:deduplicate`, которая читает
@@ -494,7 +494,7 @@ for ($attempt = 1; ; ++$attempt) {
 | Ожидание | На деле | Вместо этого |
 |---|---|---|
 | Существующие адреса `blobs/ab/cd/<sha>.<ext>` сохраняются в multi-tenant установке | `new FlatSha256KeyGenerator(prefix: 'blobs')` заменяет префикс `sha/<tenant>/<group>`, а с ним и арендатора — при привязанном провайдере это отклоняется, если область не `Global` | Однотенантная установка (провайдер не привязан): генератор с префиксом и `FlatSiblingLayout`. Иначе — генератор, сохраняющий арендатора в ключе |
-| Принять объекты, уже лежащие на своём content-ключе, без копирования | Команды `filestorage:adopt` нет; `filestorage:deduplicate` читает, хеширует и заново публикует каждую строку | В планах. Пока — `filestorage:deduplicate` |
+| Принять объекты, уже лежащие на своём content-ключе, без копирования | Команды `filestorage:adopt` нет; `filestorage:deduplicate` читает, хеширует и заново публикует каждую строку | `filestorage:deduplicate`; либо своя команда поверх `BlobLedgerInterface` — `reserve()`, затем `commit()` со строкой, — если SHA-256 и размер каждого объекта уже известны |
 | Одинаковые байты делятся между группами | `TenantGroup` по умолчанию кладёт группу в ключ | `DedupScope::Global` (или `Tenant`), см. ниже |
 
 ### Насколько широко разделяются байты

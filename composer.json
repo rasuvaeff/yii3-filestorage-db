@@ -28,7 +28,7 @@
         "psr/clock": "^1.0",
         "psr/http-factory": "^1.0",
         "psr/http-message": "^2.0",
-        "rasuvaeff/yii3-filestorage": "^0.11",
+        "rasuvaeff/yii3-filestorage": "^1.0",
         "symfony/console": "^6.4 || ^7.0 || ^8.0",
         "yiisoft/db": "^2.0",
         "yiisoft/db-migration": "^2.1"
@@ -91,7 +91,7 @@
     },
     "extra": {
         "branch-alias": {
-            "dev-master": "0.5.x-dev"
+            "dev-master": "1.0.x-dev"
         },
         "config-plugin": {
             "di": "di.php",
