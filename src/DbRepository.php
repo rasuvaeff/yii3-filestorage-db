@@ -12,6 +12,7 @@ use Rasuvaeff\Yii3Filestorage\Store\BlobId;
 use Rasuvaeff\Yii3FilestorageDb\Exception\InvalidFileRowException;
 use Rasuvaeff\Yii3FilestorageDb\Exception\MissingScopeException;
 use Yiisoft\Db\Connection\ConnectionInterface;
+use Yiisoft\Db\Exception\IntegrityException;
 use Yiisoft\Db\Expression\Expression;
 use Yiisoft\Db\Query\Query;
 
@@ -87,8 +88,9 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface
      *
      * Scoped exactly like {@see find()}: an id that does not exist and an id
      * of another tenant are both simply absent from the result. The id is
-     * compared exactly here as well — MySQL's default collation would also
-     * answer for an id differing only in case.
+     * compared exactly here as well: the statement only narrows, and every
+     * row is checked against the asked ids in PHP — MySQL's default collation
+     * would also answer for an id differing only in case.
      *
      * @param list<string> $ids
      *
@@ -131,8 +133,18 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface
      * boundary. A scoped update that affects nothing falls through to an
      * insert, where a foreign id collides on the primary key and fails loudly.
      *
+     * The id is matched byte for byte ({@see ExactId}). On MySQL and MariaDB
+     * the primary key still compares by the column's collation, so an id that
+     * differs from an existing one only in case, accents or (MariaDB) trailing
+     * spaces is not that row — the update leaves it alone — and cannot be
+     * inserted beside it either: the insert fails on the primary key, exactly
+     * like a foreign tenant's id.
+     *
      * @param BlobId|null $blob Set only by the ledger, for a row that shares bytes.
      *
+     * @throws IntegrityException The id belongs to a row this repository cannot
+     *         see (another tenant's), or — MySQL and MariaDB — collides with an
+     *         existing id that differs only in case, accents or trailing spaces.
      * @throws \JsonException
      */
     #[Override]
@@ -165,7 +177,7 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface
         }
 
         $updated = $this->db->createCommand()
-            ->update($this->table, $updates, $this->scoped(['id' => $file->id]))
+            ->update($this->table, $updates, $this->scoped(ExactId::condition($this->db, $file->id)))
             ->execute();
 
         if ($updated > 0 || $this->row($file->id) !== null) {
@@ -183,7 +195,7 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface
     public function delete(string $id): bool
     {
         return $this->db->createCommand()
-            ->delete($this->table, $this->scoped(['id' => $id]))
+            ->delete($this->table, $this->scoped(ExactId::condition($this->db, $id)))
             ->execute() > 0;
     }
 
@@ -269,7 +281,7 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface
         // MySQL counts changed rows, not matched ones: re-setting the hash a
         // row already holds reports 0, which is "found", not "missing"
         $updated = $this->db->createCommand()
-            ->update($this->table, ['content_hash' => $contentHash], $this->scoped(['id' => $id]))
+            ->update($this->table, ['content_hash' => $contentHash], $this->scoped(ExactId::condition($this->db, $id)))
             ->execute();
 
         return $updated > 0 || $this->row($id) !== null;
@@ -331,7 +343,7 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface
         /** @var array<string, mixed>|null $row */
         $row = (new Query($this->db))
             ->from($this->table)
-            ->where($this->scoped(['id' => $id]))
+            ->where($this->scoped(ExactId::condition($this->db, $id)))
             ->one();
 
         return $row;

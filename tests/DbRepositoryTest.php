@@ -16,7 +16,9 @@ use Rasuvaeff\Yii3FilestorageDb\Exception\InvalidFileRowException;
 use Rasuvaeff\Yii3FilestorageDb\Exception\MissingScopeException;
 use Rasuvaeff\Yii3FilestorageDb\FileTableName;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\FixedScope;
+use Rasuvaeff\Yii3FilestorageDb\Tests\Support\InterceptingConnection;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\SqliteDatabase;
+use Rasuvaeff\Yii3FilestorageDb\Tests\Support\StatementRecorder;
 use Testo\Assert;
 use Testo\Codecov\Covers;
 use Testo\Expect;
@@ -490,6 +492,69 @@ final class DbRepositoryTest
         Expect::exception(\Throwable::class);
 
         $scoped->save(SqliteDatabase::file('a', originalName: 'theirs.txt'));
+    }
+
+    /**
+     * An id is a byte string. MySQL's and MariaDB's default collations fold
+     * case, so there `find('ABC')` answered with the row `abc`, `delete('DEL')`
+     * removed `del`, and saving `ABC` overwrote `abc`. SQLite never did; this
+     * pins the contract here, and `CrossDatabaseMigrationTest` on the servers.
+     */
+    public function anIdDifferingOnlyInCaseIsAnotherFile(): void
+    {
+        $this->repository->save(
+            SqliteDatabase::file('abc', relativePath: 'lower/original'),
+            BlobId::create('upload', 'lower/original'),
+        );
+
+        Assert::null($this->repository->find('ABC'));
+        Assert::same($this->repository->findMany(['ABC', 'Abc']), []);
+        Assert::null($this->repository->findBlobRowId('ABC'));
+        Assert::false($this->repository->updateContentHash('ABC', SqliteDatabase::OTHER_HASH));
+        Assert::false($this->repository->delete('ABC'));
+
+        $this->repository->save(SqliteDatabase::file('ABC', relativePath: 'upper/original'));
+
+        Assert::same($this->repository->find('abc')?->relativePath, 'lower/original');
+        Assert::same($this->repository->find('abc')?->contentHash, SqliteDatabase::HASH);
+        Assert::notNull($this->repository->findBlobRowId('abc'));
+        Assert::same($this->repository->find('ABC')?->relativePath, 'upper/original');
+    }
+
+    /**
+     * On the MySQL driver every statement that picks a row by id carries the
+     * binary comparison beside the indexed one — and keeps the tenant
+     * predicate. The insert has no predicate: there the primary key decides.
+     */
+    public function everyLookupByIdIsBinaryOnTheMysqlDriver(): void
+    {
+        $connection = new InterceptingConnection($this->database->db);
+        $connection->driverName = 'mysql';
+        $recorder = new StatementRecorder($connection);
+        $repository = new DbRepository($connection, scopes: new FixedScope('acme'));
+
+        $repository->find('ABC');
+        $repository->findBlobRowId('ABC');
+        $repository->delete('ABC');
+        $repository->updateContentHash('ABC', SqliteDatabase::HASH);
+        $repository->save(SqliteDatabase::file('ABC'));
+
+        $exact = 'WHERE (("id" = \'ABC\') AND (CAST("id" AS BINARY) = \'ABC\')) AND ("scope_id" = \'acme\')';
+        $shapes = array_map(
+            static fn(string $sql): string => strtok($sql, ' ') . (str_ends_with($sql, $exact) ? ' exact' : ''),
+            $recorder->statements(),
+        );
+
+        Assert::same($shapes, [
+            'SELECT exact',
+            'SELECT exact',
+            'DELETE exact',
+            'UPDATE exact',
+            'SELECT exact',
+            'UPDATE exact',
+            'SELECT exact',
+            'INSERT',
+        ]);
     }
 
     public function aCorruptedRowIsAnExceptionRatherThanAPlausibleFile(): void

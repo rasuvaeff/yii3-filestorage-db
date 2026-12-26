@@ -18,8 +18,8 @@ which extends `BlobLedgerInterface`),
 table-name value objects `FileTableName` / `BlobTableName` /
 `BlobReservationTableName`, the migrations under `src/Migration/`, and
 `Exception\InvalidFileRowException`. `FileRowMapper`, `Timestamps`,
-`BlobRowId`, `PositiveInterval`, `ContentKeyCheck` and `ExactCollation` are
-`@internal`.
+`BlobRowId`, `PositiveInterval`, `ContentKeyCheck`, `ExactCollation` and
+`ExactId` are `@internal`.
 
 DI wiring: `config/di.php` binds the four contracts above, the three table
 names, `DbRepository`/`DbBlobLedger` by class (the scoped hot-path pair the
@@ -93,9 +93,11 @@ docker run --rm --network host -v "$PWD":/app -w /app \
 template's: `PublicVisibility`/`ProtectedVisibility` off and the regex for
 `type $name = default,` signature lines. Measured as CI runs it
 (`zend.assertions=-1`, 2026-11-28): 891 mutants, 82 undetected (43 Escaped,
-39 Not Covered), 7 ignored, MSI 90.72%, covered MSI 94.91%. The 82 fall into
-these groups, none of which a test can kill without inventing a
-scenario the schema or the driver rules out:
+39 Not Covered), 7 ignored, MSI 90.72%, covered MSI 94.91%; locally the same
+way on 2026-12-26, with `ExactId` and the widening migration in: 903 mutants,
+80 undetected (41 Escaped, 39 Not Covered), 7 timed out, 7 ignored, MSI
+91.07%. The undetected fall into these groups, none of which a test can kill
+without inventing a scenario the schema or the driver rules out:
 
 | Group | Example | Why no test kills it |
 |---|---|---|
@@ -207,6 +209,29 @@ MSI without any test getting worse.
 - **`save()` is a scoped update falling through to an insert, not an upsert.**
   An upsert matches on the primary key alone, so another tenant's row would be
   silently taken over. Ids are unguessable; "unguessable" is not a boundary.
+- **A file row is looked up by id through `ExactId::condition()`, never a bare
+  `['id' => $id]`.** `filestorage_file.id` has the table's default collation,
+  which on MySQL and MariaDB ignores case and accents (MariaDB's also trailing
+  spaces): `find('ABC')` returned `abc`, `delete('ABC')` removed it, `save()`
+  of `ABC` overwrote it. On the MySQL driver the condition is
+  `id = :id AND CAST(id AS BINARY) = :id` — the first half is what resolves
+  through the primary key (`CrossDatabaseMigrationTest` asserts `PRIMARY` in
+  `EXPLAIN` for the select, update and delete), the second only filters that
+  row; a cast alone scans the table. `findMany()` narrows with `IN` and decides
+  in PHP instead. No migration, deliberately: `filestorage_attachment.file_id`
+  references the column and a foreign key needs both sides in one collation.
+  The price is documented: on those servers two ids differing only in case
+  cannot both exist — the insert in `save()` fails on the primary key with
+  `IntegrityException`, which is the contract, not an accident. Blob ids,
+  tokens and hashes are lowercase hex and need none of this.
+- **`description` and `metadata` are `LONGTEXT` on MySQL and MariaDB**
+  (`M261226000000WidenFilestorageFileTextColumns`, one `ALTER TABLE` for both,
+  only columns still `text`, never narrowed). The code must keep working on an
+  unmigrated table. MariaDB refuses an over-long value with 1406 only when the
+  part that does not fit is single-byte, and with 1366 otherwise — a test that
+  expects 1406 has to overflow with ASCII. `StatementRecorder` and
+  `InterceptingConnection::$driverName` are how the MySQL-only statements are
+  pinned under mutation, which runs on SQLite.
 - **The blob primary key is `sha256(store:path)`.** A unique index over the
   pair would say the same thing but needs the whole 512-character path in the
   key — a prefix cannot enforce uniqueness — which MySQL refuses under the

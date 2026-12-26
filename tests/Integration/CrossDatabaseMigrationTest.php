@@ -24,10 +24,12 @@ use Rasuvaeff\Yii3FilestorageDb\DbRepository;
 use Rasuvaeff\Yii3FilestorageDb\DbScopedFileResolver;
 use Rasuvaeff\Yii3FilestorageDb\DeduplicatingStorage;
 use Rasuvaeff\Yii3FilestorageDb\DeduplicatingStorageFactory;
+use Rasuvaeff\Yii3FilestorageDb\ExactId;
 use Rasuvaeff\Yii3FilestorageDb\Migration\M260807000000CreateFilestorageFileTable;
 use Rasuvaeff\Yii3FilestorageDb\Migration\M260807000001CreateFilestorageBlobTables;
 use Rasuvaeff\Yii3FilestorageDb\Migration\M261127000000AddFilestorageFileStorePathIndex;
 use Rasuvaeff\Yii3FilestorageDb\Migration\M261128000000MakeFilestorageFileScopeIdCaseSensitive;
+use Rasuvaeff\Yii3FilestorageDb\Migration\M261226000000WidenFilestorageFileTextColumns;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\ContentAddressableInMemoryStore;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\FixedScope;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\ServerDatabase;
@@ -35,8 +37,11 @@ use Testo\Assert;
 use Testo\Codecov\CoversNothing;
 use Testo\Test;
 use Yiisoft\Db\Connection\ConnectionInterface;
+use Yiisoft\Db\Exception\Exception as DbException;
+use Yiisoft\Db\Exception\IntegrityException;
 use Yiisoft\Db\Migration\Informer\NullMigrationInformer;
 use Yiisoft\Db\Migration\MigrationBuilder;
+use Yiisoft\Db\Query\Query;
 use Yiisoft\Test\Support\Clock\StaticClock;
 
 /**
@@ -84,6 +89,7 @@ final class CrossDatabaseMigrationTest
             $blobs->up($builder);
             $storePath->up($builder);
             $scopeCase->up($builder);
+            $this->textColumnsAreWidenedOnceAndNeverNarrowed($database, $db, $builder);
 
             foreach (self::TABLES as $table) {
                 Assert::notNull($db->getTableSchema($table, true), "{$table} was not created");
@@ -96,6 +102,7 @@ final class CrossDatabaseMigrationTest
             $this->deduplicatedAddsAndRemoves($db);
             $this->reservationsAndCollection($db);
             $this->tenantsDifferingInCaseOrTrailingSpaceAreApart($db);
+            $this->fileIdsAreComparedByteForByte($database, $db);
             $this->referencedPaths($db);
             if ($database !== 'pgsql') {
                 // `LIKE` without `ESCAPE` on MySQL relies on the backslash
@@ -317,6 +324,192 @@ final class CrossDatabaseMigrationTest
 
         $scope->switchTo('Acme');
         Assert::true($repository->delete('tenant-row'));
+    }
+
+    /**
+     * `TEXT` ends at 65,535 bytes on MySQL and MariaDB: a longer description or
+     * metadata document is refused there in strict mode (error 1406; MariaDB
+     * says 1366 when the part that does not fit is multi-byte) while
+     * PostgreSQL stores it. The table as 0.4.0 left it keeps working — the
+     * code does not depend on the migration — and after it 70,000 bytes
+     * survive on every engine. A column widened by hand is not rebuilt, and
+     * the way down never narrows.
+     *
+     * @param 'mysql'|'mariadb'|'pgsql' $database
+     */
+    private function textColumnsAreWidenedOnceAndNeverNarrowed(
+        string $database,
+        ConnectionInterface $db,
+        MigrationBuilder $builder,
+    ): void {
+        $widen = new M261226000000WidenFilestorageFileTextColumns();
+        $repository = new DbRepository($db);
+        // two bytes a character: the limit is in bytes
+        $long = str_repeat('я', 35_000);
+        $type = static fn(string $column): ?string => $db
+            ->getTableSchema('filestorage_file', true)
+            ?->getColumn($column)
+            ?->getDbType();
+
+        $repository->save($this->file('wide', 'g/wide', description: 'short', metadata: ['alt' => 'cat']));
+        Assert::same($repository->find('wide')?->description, 'short');
+
+        if ($database !== 'pgsql') {
+            // ASCII on purpose: MariaDB answers 1406 only when the part that
+            // does not fit is single-byte, and 1366 ("Incorrect string value")
+            // when it is not. Both are refusals; this pins the documented one.
+            $tooLong = str_repeat('x', 70_000);
+            foreach ([['description' => $tooLong], ['metadata' => ['alt' => $tooLong]]] as $columns) {
+                $refused = '';
+
+                try {
+                    $repository->save($this->file('wide', 'g/wide', ...$columns));
+                } catch (DbException $e) {
+                    $refused = substr($e->getMessage(), 0, 200);
+                }
+                Assert::string($refused)->contains('1406');
+            }
+            Assert::same($repository->find('wide')?->description, 'short');
+
+            $db->createCommand('ALTER TABLE filestorage_file MODIFY description MEDIUMTEXT NULL')->execute();
+            $widen->up($builder);
+            Assert::same($type('description'), 'mediumtext');
+            Assert::same($type('metadata'), 'longtext');
+            $db->createCommand(
+                'ALTER TABLE filestorage_file MODIFY description TEXT NULL, MODIFY metadata TEXT NOT NULL',
+            )->execute();
+        }
+
+        $widen->up($builder);
+        $widen->down($builder);
+
+        $expected = $database === 'pgsql' ? 'text' : 'longtext';
+        Assert::same($type('description'), $expected);
+        Assert::same($type('metadata'), $expected);
+        Assert::false($db->getTableSchema('filestorage_file', true)?->getColumn('description')?->isNotNull());
+        Assert::true($db->getTableSchema('filestorage_file', true)?->getColumn('metadata')?->isNotNull());
+
+        // the row written before the migration is still there, whole
+        Assert::same($repository->find('wide')?->metadata, ['alt' => 'cat']);
+
+        $repository->save($this->file('wide', 'g/wide', description: $long, metadata: ['alt' => $long]));
+        Assert::same($repository->find('wide')?->description, $long);
+        Assert::same($repository->find('wide')?->metadata, ['alt' => $long]);
+        Assert::true($repository->delete('wide'));
+    }
+
+    /**
+     * `filestorage_file.id` carries the table's default collation, which on
+     * MySQL and MariaDB folds case and accents (and, on MariaDB, trailing
+     * spaces). `find('ABC')` returned the row `abc`, `delete('ABC')` removed
+     * it, and saving a file with the id `ABC` overwrote it. Every lookup is
+     * exact now. What the engines still differ in: PostgreSQL stores `ABC`
+     * beside `abc`, MySQL and MariaDB refuse it on the primary key — loudly.
+     *
+     * @param 'mysql'|'mariadb'|'pgsql' $database
+     */
+    private function fileIdsAreComparedByteForByte(string $database, ConnectionInterface $db): void
+    {
+        $repository = new DbRepository($db);
+        $resolver = new DbScopedFileResolver($db);
+        $ledger = new DbBlobLedger(db: $db, repository: $repository, clock: new StaticClock($this->at('00:00')));
+        $blob = BlobId::create('upload', 'g/lower');
+        $hash = hash('sha256', 'other');
+
+        $repository->save($this->file('abc', 'g/lower'), $blob);
+        $repository->save($this->file('unrelated', 'g/unrelated'));
+        $blobRowId = $repository->findBlobRowId('abc');
+        Assert::notNull($blobRowId);
+
+        foreach (['ABC', 'Abc', 'ábc', 'abc '] as $other) {
+            $label = "\"{$other}\" is not \"abc\"";
+
+            Assert::null($repository->find($other), $label);
+            Assert::same($repository->findMany([$other]), [], $label);
+            Assert::null($repository->findBlobRowId($other), $label);
+            Assert::null($resolver->findInScope($other, null), $label);
+            Assert::false($repository->updateContentHash($other, $hash), $label);
+            Assert::false($ledger->releaseFile($other, $this->at('01:00')), $label);
+            Assert::false($repository->delete($other), $label);
+
+            $collided = false;
+
+            try {
+                $repository->save($this->file($other, 'g/other'));
+            } catch (IntegrityException) {
+                $collided = true;
+            }
+
+            if ($other === 'ABC') {
+                Assert::same($collided, $database !== 'pgsql', 'only the MySQL family refuses the second id');
+            }
+
+            // refused or stored beside it — never written over
+            $kept = $repository->find('abc');
+            Assert::same($kept?->id, 'abc', $label);
+            Assert::same($kept?->relativePath, 'g/lower', $label);
+            Assert::null($kept?->contentHash, $label);
+            Assert::same($repository->findBlobRowId('abc'), $blobRowId, $label);
+
+            if (!$collided) {
+                Assert::same($repository->find($other)?->relativePath, 'g/other', $label);
+                Assert::true($repository->delete($other), $label);
+                Assert::notNull($repository->find('abc'), $label);
+            }
+        }
+
+        $scope = new FixedScope('acme');
+        $scoped = new DbRepository($db, scopes: $scope);
+        $scoped->save($this->file('scoped', 'g/scoped'));
+        Assert::null($scoped->find('SCOPED'));
+        Assert::false($scoped->delete('SCOPED'));
+        Assert::null($resolver->findInScope('SCOPED', 'acme'));
+        Assert::same($resolver->findInScope('scoped', 'acme')?->id, 'scoped');
+
+        if ($database !== 'pgsql') {
+            // the binary comparison rides beside the indexed one: the row is
+            // still found through the primary key, not by scanning the table
+            $table = $db->getQuoter()->quoteTableName('filestorage_file');
+            $where = static fn(string $id): string => substr(
+                (new Query($db))->where(ExactId::condition($db, $id))->createCommand()->getRawSql(),
+                offset: \strlen('SELECT * '),
+            );
+
+            foreach (
+                [
+                    "SELECT * FROM {$table} {$where('abc')}",
+                    "SELECT * FROM {$table} {$where('scoped')} AND scope_id = 'acme'",
+                    "UPDATE {$table} SET content_hash = NULL {$where('abc')}",
+                    "DELETE FROM {$table} {$where('abc')}",
+                ] as $statement
+            ) {
+                /** @var array<string, mixed>|null $plan */
+                $plan = $db->createCommand('EXPLAIN ' . $statement)->queryOne();
+                Assert::same($plan['key'] ?? null, 'PRIMARY', $statement);
+            }
+        }
+
+        Assert::true($scoped->delete('scoped'));
+        Assert::true($repository->delete('unrelated'));
+        Assert::true($repository->delete('abc'));
+    }
+
+    /**
+     * @param array<string, scalar|null> $metadata
+     */
+    private function file(string $id, string $relativePath, ?string $description = null, array $metadata = []): File
+    {
+        return File::create(
+            id: $id,
+            storeName: 'upload',
+            groupName: 'common',
+            relativePath: $relativePath,
+            originalName: 'a.txt',
+            size: 1,
+            createdAt: $this->at('00:00'),
+            description: $description,
+            metadata: $metadata,
+        );
     }
 
     /**

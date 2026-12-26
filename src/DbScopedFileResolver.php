@@ -47,11 +47,12 @@ final readonly class DbScopedFileResolver implements ScopedFileResolverInterface
     {
         // `['scope_id' => null]` builds `scope_id IS NULL`, which is what an
         // unscoped application's rows carry. Matching null against null is the
-        // correct answer here, not a missing predicate.
+        // correct answer here, not a missing predicate. The id is matched
+        // byte for byte, like the repository does: see ExactId.
         /** @var array<string, mixed>|null $row */
         $row = (new Query($this->db))
             ->from($this->table)
-            ->where(['id' => $id, 'scope_id' => $scopeId])
+            ->where(['and', ExactId::condition($this->db, $id), ['scope_id' => $scopeId]])
             ->one();
 
         return $row === null ? null : $this->mapper->fromRow($row);

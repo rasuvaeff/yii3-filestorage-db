@@ -9,7 +9,9 @@ use Rasuvaeff\Yii3FilestorageDb\DbScopedFileResolver;
 use Rasuvaeff\Yii3FilestorageDb\Exception\MissingScopeException;
 use Rasuvaeff\Yii3FilestorageDb\FileTableName;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\FixedScope;
+use Rasuvaeff\Yii3FilestorageDb\Tests\Support\InterceptingConnection;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\SqliteDatabase;
+use Rasuvaeff\Yii3FilestorageDb\Tests\Support\StatementRecorder;
 use Testo\Assert;
 use Testo\Codecov\Covers;
 use Testo\Lifecycle\AfterTest;
@@ -79,6 +81,38 @@ final class DbScopedFileResolverTest
     public function anUnknownIdentifierResolvesToNothing(): void
     {
         Assert::null($this->resolver->findInScope('nope', 'tenant-a'));
+    }
+
+    /**
+     * A signed token for `ABC` must not serve the file `abc`. SQLite never
+     * confused them; MySQL's and MariaDB's default collations do, so there
+     * the statement compares the id as bytes too (the live servers run it in
+     * `CrossDatabaseMigrationTest`).
+     */
+    public function anIdDifferingOnlyInCaseResolvesToNothing(): void
+    {
+        $this->saveAs('tenant-a', 'abc');
+
+        Assert::null($this->resolver->findInScope('ABC', 'tenant-a'));
+        Assert::same($this->resolver->findInScope('abc', 'tenant-a')?->id, 'abc');
+    }
+
+    public function theLookupIsBinaryOnTheMysqlDriverAndKeepsTheScope(): void
+    {
+        $connection = new InterceptingConnection($this->database->db);
+        $connection->driverName = 'mysql';
+        $recorder = new StatementRecorder($connection);
+        $resolver = new DbScopedFileResolver($connection);
+
+        $resolver->findInScope('ABC', 'tenant-a');
+        $resolver->findInScope('ABC', null);
+
+        Assert::same($recorder->statements(), [
+            'SELECT * FROM "filestorage_file" WHERE (("id" = \'ABC\') AND (CAST("id" AS BINARY) = \'ABC\'))'
+            . ' AND ("scope_id" = \'tenant-a\')',
+            'SELECT * FROM "filestorage_file" WHERE (("id" = \'ABC\') AND (CAST("id" AS BINARY) = \'ABC\'))'
+            . ' AND ("scope_id" IS NULL)',
+        ]);
     }
 
     public function theTableNameComesFromTheValueObject(): void
