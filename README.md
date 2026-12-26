@@ -446,6 +446,30 @@ the base facade would; shared bytes are only ever deleted by the collector. A
 body that declares no length is also stopped at the group's `maxBytes` while it
 is hashed, with the base facade's `UploadSizeException`.
 
+**`add()` can throw `BlobBusyException`.** It happens when the same content is
+uploaded while `filestorage:gc` is deleting that very blob. No row was saved,
+and the package does not retry: how long a request may wait is the
+application's decision. The collector normally holds a blob only while it moves
+the object into the quarantine, so a few short attempts are enough. If the
+collector crashed, the blob stays busy until its lease expires (5 minutes in
+`filestorage:gc`): stop after a bounded number of attempts and ask the client
+to retry, `503` in HTTP terms.
+
+```php
+for ($attempt = 1; ; ++$attempt) {
+    try {
+        $file = $storage->add($upload(), groupName: 'photos'); // a closure: a fresh Upload each time
+        break;
+    } catch (BlobBusyException $busy) {
+        if ($attempt === 5) {
+            throw $busy;
+        }
+
+        usleep(200_000);
+    }
+}
+```
+
 **Links minted outside the tenant's request.** With deduplication on,
 `StorageInterface` resolves to `DeduplicatingStorage`, which implements core's
 `ProxyUrlAwareStorageInterface`: `$storage->withProxyUrls($urls->forScope($tenantId))->urlFor($file)`

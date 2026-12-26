@@ -449,6 +449,29 @@ $keys = new FlatSha256KeyGenerator(prefix: 'blobs');
 при хешировании тоже останавливается на `maxBytes` группы — с тем же
 `UploadSizeException`, что у базового фасада.
 
+**`add()` может бросить `BlobBusyException`.** Так бывает, когда то же
+содержимое загружают, пока `filestorage:gc` удаляет именно этот blob. Строка не
+сохранена, и сам пакет не повторяет: сколько запросу можно ждать, решает
+приложение. Обычно сборщик держит blob лишь на время переноса объекта в
+карантин, поэтому хватает нескольких коротких попыток. Если сборщик упал, blob
+занят до истечения lease (5 минут у `filestorage:gc`): ограничьте число попыток
+и попросите клиента повторить позже, в терминах HTTP — `503`.
+
+```php
+for ($attempt = 1; ; ++$attempt) {
+    try {
+        $file = $storage->add($upload(), groupName: 'photos'); // замыкание: каждый раз новый Upload
+        break;
+    } catch (BlobBusyException $busy) {
+        if ($attempt === 5) {
+            throw $busy;
+        }
+
+        usleep(200_000);
+    }
+}
+```
+
 **Ссылки, выпущенные вне запроса тенанта.** При включённой дедупликации
 `StorageInterface` резолвится в `DeduplicatingStorage`, который реализует
 `ProxyUrlAwareStorageInterface` ядра: `$storage->withProxyUrls($urls->forScope($tenantId))->urlFor($file)`
