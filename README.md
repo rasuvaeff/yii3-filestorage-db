@@ -301,6 +301,14 @@ handed the object it is in the middle of constructing. It asks core for
 exactly this since 0.1.1. Nothing to configure, and the same rule applies to any
 decorator you write yourself.
 
+An `add()` without a group goes where core's own facade would send it:
+`params['rasuvaeff/yii3-filestorage']['defaultGroup']`, which this package's
+wiring hands the factory. Until 0.4.2 the factory ignored it and used `common`,
+so with another default group in core a group-less upload landed in `common`,
+under that group's policy. A `defaultGroup` passed to `create()` still wins; a
+factory you construct yourself takes the group as its own `defaultGroup`
+argument, and falls back to `common` without one.
+
 `reservationTtl` and `deleteGracePeriod` must be positive (`InvalidArgumentException`
 otherwise): with zero grace "scheduled" and "collectable" are one instant, and a
 writer joining a blob that is losing its last reference races the collector
@@ -466,6 +474,13 @@ row already at its content key is recognised and skipped. A run with a
 different key — another `--scope`, key generator or `extensionOverrides` —
 moves already-shared rows again, and `commit()` schedules the blob each row
 left, so `filestorage:gc` collects it after the grace period.
+
+A read that returns nothing before the end of the object — a stalled source —
+fails that row (`failed <id>: …`) before anything is reserved: the row keeps its
+object, hash and size, and the run goes on to the summary and the resume
+cursor. Until 0.4.2 the part that had arrived was hashed as the whole object.
+A live `add()` answers the same condition with `AddException`, having written
+nothing.
 
 **The old object is left behind on purpose.** It becomes an orphan the moment
 its row is repointed, and `filestorage:gc --orphans --apply` reclaims it once

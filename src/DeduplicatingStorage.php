@@ -13,6 +13,7 @@ use Rasuvaeff\Yii3Filestorage\Exception\AddException;
 use Rasuvaeff\Yii3Filestorage\Exception\BlobBusyException;
 use Rasuvaeff\Yii3Filestorage\Exception\InvalidConfigException;
 use Rasuvaeff\Yii3Filestorage\Exception\RemoveException;
+use Rasuvaeff\Yii3Filestorage\Exception\StoreException;
 use Rasuvaeff\Yii3Filestorage\Exception\UploadSizeException;
 use Rasuvaeff\Yii3Filestorage\File;
 use Rasuvaeff\Yii3Filestorage\Id\IdGeneratorInterface;
@@ -454,6 +455,7 @@ final readonly class DeduplicatingStorage implements StorageInterface
      *
      * @return array{non-empty-string, int<0, max>}|null
      *
+     * @throws StoreException When a read returns nothing before the end.
      * @throws UploadSizeException
      */
     private function digestWithinLimit(Upload $upload, int $maxBytes): ?array
@@ -469,10 +471,13 @@ final readonly class DeduplicatingStorage implements StorageInterface
 
         while (!$stream->eof()) {
             $chunk = $stream->read(self::CHUNK);
-            if ($chunk === '') {
-                break;
+            // An empty chunk is the end only when the stream says so, and then
+            // the loop condition ends the pass. Before that it is a stalled
+            // source: taking it for the end would hash, reserve and store the
+            // part that arrived as if it were the whole upload.
+            if ($chunk === '' && !$stream->eof()) {
+                throw new StoreException('Could not hash upload: the stream returned no bytes before EOF');
             }
-
 
             $read += \strlen($chunk);
             if ($maxBytes > 0 && $read > $maxBytes) {

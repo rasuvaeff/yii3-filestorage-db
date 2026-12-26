@@ -1,5 +1,13 @@
 # Upgrade
 
+## 0.4.1 → 0.4.2
+
+No migration. One behaviour to know about if deduplication is on **and** core's
+`params['rasuvaeff/yii3-filestorage']['defaultGroup']` is not `common`: an `add()` without a group used to go to
+`common`; it now goes to core's default group, as it does without deduplication. Rows already written keep the
+group they have. If you passed `defaultGroup:` to `DeduplicatingStorageFactory::create()` to work around this, it
+keeps working and can be removed.
+
 ## 0.4.0 → 0.4.1
 
 1. **MySQL and MariaDB: run `./yii migrate:up`.** `M261226000000WidenFilestorageFileTextColumns` changes

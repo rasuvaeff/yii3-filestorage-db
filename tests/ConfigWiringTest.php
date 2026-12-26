@@ -19,6 +19,7 @@ use Rasuvaeff\Yii3Filestorage\Store\BlobLedgerInterface;
 use Rasuvaeff\Yii3Filestorage\Store\StoreInterface;
 use Rasuvaeff\Yii3Filestorage\Store\StoreRegistry;
 use Rasuvaeff\Yii3Filestorage\Test\InMemoryStore;
+use Rasuvaeff\Yii3Filestorage\Upload;
 use Rasuvaeff\Yii3FilestorageDb\BlobReservationTableName;
 use Rasuvaeff\Yii3FilestorageDb\BlobTableName;
 use Rasuvaeff\Yii3FilestorageDb\Command\DeduplicateCommand;
@@ -161,6 +162,99 @@ final class ConfigWiringTest
         );
 
         Assert::instanceOf($container->get(StorageInterface::class), DeduplicatingStorage::class);
+    }
+
+    /**
+     * The deduplicating facade replaces core's, so an `add()` without a group
+     * has to go where core's would: `params['rasuvaeff/yii3-filestorage']['defaultGroup']`.
+     * The factory used to be wired without it and fell back to `common` —
+     * with core set to `media`, a group-less upload landed in `common`, under
+     * that group's policy. Here `common` refuses everything and `media` takes
+     * plain text, so the wrong group is an exception and the right one a row.
+     */
+    public function aGroupLessAddThroughTheDocumentedOverrideLandsInCoresDefaultGroup(): void
+    {
+        $container = $this->deduplicatingContainer(coreParams: [
+            'defaultGroup' => 'media',
+            'policies' => [
+                'common' => ['maxBytes' => 1],
+                'media' => ['allowedMimeTypes' => ['text/plain'], 'maxBytes' => 1024],
+            ],
+        ]);
+        $storage = $container->get(StorageInterface::class);
+        $http = $container->get(StreamFactoryInterface::class);
+
+        $file = $storage->add(Upload::fromStream($http->createStream('hello world'), 'note.txt', $http));
+
+        Assert::instanceOf($storage, DeduplicatingStorage::class);
+        Assert::same($file->groupName, 'media');
+        Assert::same($container->get(RepositoryInterface::class)->find($file->id)?->groupName, 'media');
+        // the very group core's own facade uses for the same call
+        Assert::same(
+            $container->get(Storage::class)
+                ->add(Upload::fromStream($http->createStream('unique'), 'note.txt', $http))
+                ->groupName,
+            'media',
+        );
+    }
+
+    /**
+     * A group named in `create()` is the application's explicit choice and
+     * still wins over core's parameter.
+     */
+    public function aDefaultGroupNamedInCreateWinsOverCoresParameter(): void
+    {
+        $container = $this->deduplicatingContainer(
+            coreParams: ['defaultGroup' => 'media'],
+            create: static fn(DeduplicatingStorageFactory $factory): StorageInterface
+                => $factory->create(defaultGroup: 'docs'),
+        );
+        $http = $container->get(StreamFactoryInterface::class);
+
+        $file = $container->get(StorageInterface::class)
+            ->add(Upload::fromStream($http->createStream('hello world'), 'note.txt', $http));
+
+        Assert::same($file->groupName, 'docs');
+    }
+
+    /**
+     * Read alone — without core's params in the array, as every other test
+     * here reads it — the wiring must still build, and the group is the
+     * library default.
+     */
+    public function withoutCoresParamsTheFactoryKeepsTheLibraryDefaultGroup(): void
+    {
+        $container = $this->deduplicatingContainer(coreParams: null);
+        $http = $container->get(StreamFactoryInterface::class);
+
+        $file = $container->get(StorageInterface::class)
+            ->add(Upload::fromStream($http->createStream('hello world'), 'note.txt', $http));
+
+        Assert::same($file->groupName, 'common');
+    }
+
+    /**
+     * The documented application override on top of core's definitions, with
+     * a store that can put-if-absent.
+     *
+     * @param array<string, mixed>|null $coreParams
+     * @param (\Closure(DeduplicatingStorageFactory): StorageInterface)|null $create
+     */
+    private function deduplicatingContainer(?array $coreParams, ?\Closure $create = null): Container
+    {
+        return $this->container(
+            extra: [
+                StoreInterface::class => static fn(
+                    StreamFactoryInterface $streams,
+                ): StoreInterface => new ContentAddressableInMemoryStore(
+                    inner: new InMemoryStore(name: 'upload', streamFactory: $streams),
+                ),
+                StorageInterface::class => $create ?? static fn(DeduplicatingStorageFactory $factory): StorageInterface
+                    => $factory->create(scope: DedupScope::TenantGroup),
+            ],
+            core: true,
+            coreParams: $coreParams,
+        );
     }
 
     /**
@@ -355,15 +449,22 @@ final class ConfigWiringTest
     /**
      * @param array<string, mixed> $extra
      * @param array<string, mixed> $params
+     * @param array<string, mixed>|null $coreParams Overrides of core's own params. Given, both packages'
+     *        params are one array — what `yiisoft/config` hands every `di.php` of an application. Null,
+     *        this package's `di.php` sees only its own params: the file read alone.
      */
-    private function container(array $extra = [], array $params = [], bool $core = false): Container
-    {
-        $definitions = $this->definitions($params);
+    private function container(
+        array $extra = [],
+        array $params = [],
+        bool $core = false,
+        ?array $coreParams = null,
+    ): Container {
+        $definitions = $this->definitions($params, $coreParams);
         if ($core) {
             // Core's own definitions beneath this package's. That the two
             // packages claim no key of each other's is checked by
             // `bin/config-merge-harness`, which runs the real config plugin.
-            $definitions += $this->coreDefinitions();
+            $definitions += $this->coreDefinitions($coreParams ?? []);
         }
 
         $definitions[ConnectionInterface::class] = fn(): ConnectionInterface => $this->database->db;
@@ -385,28 +486,47 @@ final class ConfigWiringTest
 
     /**
      * @param array<string, mixed> $overrides
+     * @param array<string, mixed>|null $coreParams
      *
      * @return array<string, mixed>
      */
-    private function definitions(array $overrides = []): array
+    private function definitions(array $overrides = [], ?array $coreParams = null): array
     {
         $params = $this->params();
         $params['rasuvaeff/yii3-filestorage-db'] = [
             ...$params['rasuvaeff/yii3-filestorage-db'],
             ...$overrides,
         ];
+        if ($coreParams !== null) {
+            $params['rasuvaeff/yii3-filestorage'] = $this->coreParams($coreParams)['rasuvaeff/yii3-filestorage'];
+        }
 
         return require __DIR__ . '/../config/di.php';
     }
 
     /**
+     * @param array<string, mixed> $overrides
+     *
      * @return array<string, mixed>
      */
-    private function coreDefinitions(): array
+    private function coreDefinitions(array $overrides = []): array
     {
-        $params = require self::CORE . '/config/params.php';
+        $params = $this->coreParams($overrides);
 
         return require self::CORE . '/config/di.php';
+    }
+
+    /**
+     * @param array<string, mixed> $overrides
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    private function coreParams(array $overrides): array
+    {
+        $params = require self::CORE . '/config/params.php';
+        $params['rasuvaeff/yii3-filestorage'] = [...$params['rasuvaeff/yii3-filestorage'], ...$overrides];
+
+        return $params;
     }
 
     /**
