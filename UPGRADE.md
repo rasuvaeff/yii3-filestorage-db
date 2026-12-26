@@ -1,5 +1,91 @@
 # Upgrade
 
+## 0.4.x → 0.5.0
+
+Requires `rasuvaeff/yii3-filestorage` ^0.11 — read its `UPGRADE.md` first. No migration here. Steps 1–3 are for
+installations that turned deduplication on; 4–6 are for everybody.
+
+1. **Move the deduplication settings into params.** `DeduplicatingStorageFactory::create()` no longer takes
+   `dedupMaxBytes`, `reservationTtl` or `deleteGracePeriod`, and the arguments it keeps are all optional:
+   `create(?DedupScope $scope = null, ?string $storeName = null, ?string $defaultGroup = null)`.
+
+   ```php
+   // before
+   StorageInterface::class => static fn (DeduplicatingStorageFactory $f): StorageInterface => $f->create(
+       scope: DedupScope::Tenant,
+       dedupMaxBytes: 52_428_800,
+       deleteGracePeriod: new DateInterval('PT2H'),
+   ),
+
+   // after: config/common/params.php
+   'rasuvaeff/yii3-filestorage-db' => [
+       'deduplication' => [
+           'scope' => 'tenant',             // tenant-group (default) | tenant | global
+           'maxBytes' => 52_428_800,        // a positive number of bytes; null = no limit
+           'reservationTtl' => 'PT15M',     // ISO 8601
+           'deleteGracePeriod' => 'PT2H',   // ISO 8601
+       ],
+   ],
+   // and: config/common/di/filestorage.php
+   StorageInterface::class => static fn (DeduplicatingStorageFactory $f): StorageInterface => $f->create(),
+   ```
+
+   A key you leave out keeps its default (the values `create()` used to default to); an unknown key, a zero delay
+   or a cap of `0` is an `InvalidConfigException`. `filestorage:deduplicate` reads the same settings, so its
+   `--scope` and `--max-bytes` no longer have to be repeated on the command line — drop them from cron entries
+   unless you override the scope in `create()`.
+2. **`filestorage:deduplicate`: `--max-bytes=0` and `--limit=0` are refused.** Both options are positive whole
+   numbers now, as in core's commands. Zero used to mean "no cap" for `--max-bytes`; say that with
+   `'maxBytes' => null` in the params instead. A value that is not a number (`100MB`) is an error, as before, now
+   reported as `--max-bytes must be a positive whole number`.
+3. **Multi-tenant installations: run `filestorage:deduplicate --apply` again, once per tenant.** The tenant segment
+   of a content key (`sha/<tenant>/…`) is now 32 hex characters of SHA-256 of the tenant id; it was 16 characters
+   of xxh128. Nothing is lost and nothing has to happen at deploy time, but until the command has run, a new upload
+   does not join the blob an older upload of the same bytes created — it is stored a second time under the new
+   key.
+
+   ```bash
+   # for each tenant, with the tenant established the way your other console jobs establish it
+   ./yii filestorage:deduplicate --apply --limit=1000
+   ./yii filestorage:deduplicate --apply --limit=1000 --after=<the last id it printed>   # until it prints none
+   ./yii filestorage:gc --apply   # after the grace period: collects the blobs the rows left
+   ```
+
+   Each row is repointed to its new key and the blob it left is scheduled, not deleted: readers may still hold the
+   old path, and `filestorage:gc` collects it once `deleteGracePeriod` has passed. A second run over the same rows
+   reports them as already shared. Not affected: an installation with no `FileScopeProviderInterface` bound (its
+   segment is the literal `shared`) and the `global` scope (no tenant segment at all).
+4. **Exceptions that changed class.**
+
+   | Where | Before | Now |
+   |---|---|---|
+   | `DbRepository::save()` — the id is taken (another tenant's row, or on MySQL/MariaDB an id differing only in case) | `Yiisoft\Db\Exception\IntegrityException` | `Exception\FileIdConflictException`, the driver's exception as its previous one. Any other integrity violation is still `IntegrityException` |
+   | `DeduplicatingStorage::remove()` — the release failed, nothing was removed | `RemoveException` | core's `FileNotRemovedException`. `RemoveException` now only means: the row is gone, its object was left |
+   | `DeduplicatingStorage::add()` — the upload body stopped before its end | `AddException` (previous: `StoreException`) | core's `UploadFailedException`, thrown as it is |
+
+   Code that catches core's `FilestorageException` marker catches all three, as before.
+5. **Constructors and signatures, if you build these classes by hand** (the container wiring is updated for you):
+   - `DbBlobLedger` has no `deleteGracePeriod` argument; `commit($reservation, $file, $deleteAfter)` is handed the
+     end of the grace period for a blob the row pointed at before (core's `BlobLedgerInterface`).
+   - `DeduplicatingStorage` takes `DedupSettings $settings` in place of `scope`, `dedupMaxBytes`, `reservationTtl`
+     and `deleteGracePeriod`.
+   - `DeduplicatingStorageFactory` takes `DbBlobLedger $ledger` (it used to accept any `BlobLedgerInterface` and
+     refuse the others at `create()`), and a `DedupSettings $settings`.
+   - `DeduplicatingStorage::withProxyUrls()` needs the wrapped facade to implement core's
+     `ProxyUrlAwareStorageInterface` — core's `Storage` does. A decorator of your own between the two has to
+     implement it and hand the call on.
+   - `DbRepository::files()` has a third parameter, `?array $groupNames` (core's
+     `MaintenanceRepositoryInterface`).
+   - `DeduplicateCommand`'s constructor is `@internal`: resolve the command from the container.
+6. **Internal now, and out of the documentation:** `DbRepository::findBlobRowId()`, `DbRepository::hasTenantRows()`,
+   the `$blob` parameter of `DbRepository::save()`, `DbBlobLedger::sharesConnectionWith()`; the constant
+   `DbBlobLedger::FIND_MANY_CHUNK` is private. They are the ledger's plumbing and may change without a major
+   version. `findMany()` and `usesConnection()` stay public.
+
+Worth checking while you are here, though nothing changed: under `globalMaintenanceAccess` the DI ids
+`MaintenanceRepositoryInterface` and `BlobLedgerInterface` see every tenant. Your own console commands and queue
+jobs that run in that container must inject `DbRepository` / `DbBlobLedger` instead.
+
 ## 0.4.1 → 0.4.2
 
 No migration. One behaviour to know about if deduplication is on **and** core's

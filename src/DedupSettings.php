@@ -111,7 +111,7 @@ final readonly class DedupSettings
                 ),
             );
         } catch (\InvalidArgumentException $e) {
-            throw new InvalidConfigException('deduplication.' . $e->getMessage(), 0, $e);
+            throw new InvalidConfigException('deduplication.' . $e->getMessage(), previous: $e);
         }
     }
 
@@ -143,8 +143,7 @@ final readonly class DedupSettings
         } catch (\Exception $e) {
             throw new InvalidConfigException(
                 sprintf('deduplication.%s must be an ISO 8601 duration such as PT15M', $name),
-                0,
-                $e,
+                previous: $e,
             );
         }
     }

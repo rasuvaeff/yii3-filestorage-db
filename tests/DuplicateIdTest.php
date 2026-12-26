@@ -138,5 +138,17 @@ final class DuplicateIdTest
         yield 'a driver this package does not know' => ['oci', ['23000', 1, 'ORA-00001: unique constraint'], false];
         yield 'no error info at all' => ['sqlite', null, false];
         yield 'error info with the wrong types' => ['sqlite', [23000, '19', ['UNIQUE constraint failed: t.id']], false];
+        yield 'the right code beside a message that is not text' => [
+            'sqlite',
+            ['23000', 19, ['UNIQUE constraint failed: t.id']],
+            false,
+        ];
+        yield 'the right code and no message' => ['mysql', ['23000', 1062], false];
+        yield 'the message under another index' => ['mysql', ['23000', 1062, 'no key named', $mysqlDuplicate], false];
+        // PostgreSQL is told by SQLSTATE: the driver code beside it plays no part
+        yield 'PostgreSQL without a driver code' => ['pgsql', [0 => '23505', 2 => $pgsqlDuplicate], true];
+        yield 'MySQL without an SQLSTATE' => ['mysql', [1 => 1062, 2 => $mysqlDuplicate], true];
+        yield 'a code given as text' => ['mysql', ['23000', '1062', $mysqlDuplicate], false];
+        yield 'an SQLSTATE given as a number' => ['pgsql', [23505, 7, $pgsqlDuplicate], false];
     }
 }

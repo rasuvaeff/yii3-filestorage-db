@@ -464,6 +464,23 @@ final class DeduplicateCommandTest
     }
 
     /**
+     * The cap goes on to the store too, which refuses an oversized object
+     * itself rather than trusting a caller that already checked — and a
+     * setting of "no limit" reaches it as the store's own "no cap", zero.
+     */
+    public function theCapIsHandedToTheStore(): void
+    {
+        $this->store('a', 'hello');
+        $this->store('b', 'other');
+
+        $this->run(['--apply' => true, '--limit' => 1, '--max-bytes' => 5]);
+        $this->run(['--apply' => true, '--after' => 'a'], settings: new DedupSettings(maxBytes: null));
+
+        Assert::same($this->store->maxBytesGivenFor($this->blobFor('common', 'hello')->relativePath()), 5);
+        Assert::same($this->store->maxBytesGivenFor($this->blobFor('common', 'other')->relativePath()), 0);
+    }
+
+    /**
      * Leaving `--scope` out means the configured scope, which is what the
      * running storage keys uploads with.
      */

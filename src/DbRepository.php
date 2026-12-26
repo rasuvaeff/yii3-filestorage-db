@@ -409,15 +409,15 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface, Bat
      */
     private function inGroups(array $groupNames): array
     {
-        $groupNames = array_values(array_unique($groupNames));
+        $groupNames = array_unique($groupNames);
         $plain = ['in', 'group_name', $groupNames];
         if ($this->db->getDriverName() !== 'mysql') {
             return $plain;
         }
 
         $parameters = [];
-        foreach ($groupNames as $i => $groupName) {
-            $parameters[":fs_group_{$i}"] = $groupName;
+        foreach ($groupNames as $groupName) {
+            $parameters[':fs_group_' . \count($parameters)] = $groupName;
         }
 
         return [

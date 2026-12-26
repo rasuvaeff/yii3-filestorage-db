@@ -71,6 +71,7 @@ use Throwable;
 final class DeduplicateCommand extends Command
 {
     private const int CHUNK = 262_144;
+    private const int DEFAULT_LIMIT = 1000;
 
     /**
      * Built by the container. The command's name, options and exit codes are
@@ -101,8 +102,7 @@ final class DeduplicateCommand extends Command
                 'scope',
                 null,
                 InputOption::VALUE_REQUIRED,
-                'Sharing boundary: tenant-group, tenant or global. Default: the deduplication.scope parameter, '
-                . 'which is what the running storage uses',
+                'Sharing boundary: tenant-group, tenant or global [default: the deduplication.scope parameter]',
             )
             ->addOption('store', null, InputOption::VALUE_REQUIRED, 'Store to migrate within')
             ->addOption('after', null, InputOption::VALUE_REQUIRED, 'Resume after this file id')
@@ -111,14 +111,13 @@ final class DeduplicateCommand extends Command
                 null,
                 InputOption::VALUE_REQUIRED,
                 'Stop after this many rows: a positive whole number',
-                '1000',
+                self::DEFAULT_LIMIT,
             )
             ->addOption(
                 'max-bytes',
                 null,
                 InputOption::VALUE_REQUIRED,
-                'Rows larger than this keep their unique object, as a live add would: a positive whole number. '
-                . 'Default: the deduplication.maxBytes parameter',
+                'Rows larger than this keep their unique object [default: the deduplication.maxBytes parameter]',
             );
     }
 
@@ -129,7 +128,8 @@ final class DeduplicateCommand extends Command
         $options = $input->getOptions();
 
         $apply = (bool) ($input->getOptions()['apply'] ?? false);
-        $limit = $this->positiveOption($options, 'limit') ?? 1;
+        // the option has a default, so it is never left out
+        $limit = $this->positiveOption($options, 'limit') ?? self::DEFAULT_LIMIT;
         // left out, the cap is the configured one — which may be none at all
         $maxBytes = $this->positiveOption($options, 'max-bytes') ?? $this->settings->maxBytes;
 
@@ -562,8 +562,8 @@ final class DeduplicateCommand extends Command
         }
 
         $given = \is_scalar($options[$name]) ? (string) $options[$name] : get_debug_type($options[$name]);
-        $number = \is_scalar($options[$name]) && preg_match('/^[0-9]{1,18}\z/', $given) === 1 ? (int) $given : 0;
-        if ($number < 1) {
+        $number = (int) $given;
+        if (!\is_scalar($options[$name]) || preg_match('/^[0-9]{1,18}\z/', $given) !== 1 || $number < 1) {
             throw new InvalidOptionException(sprintf('--%s must be a positive whole number, got "%s"', $name, $given));
         }
 

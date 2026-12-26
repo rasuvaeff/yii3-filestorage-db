@@ -38,25 +38,44 @@ final readonly class DuplicateId
     private const string PGSQL_UNIQUE_VIOLATION = '23505';
     private const int SQLITE_CONSTRAINT = 19;
 
+    private const int SQLSTATE = 0;
+    private const int DRIVER_CODE = 1;
+    private const int MESSAGE = 2;
+
     private function __construct() {}
 
     public static function caused(ConnectionInterface $db, IntegrityException $e): bool
     {
         // PDO's errorInfo: SQLSTATE, the driver's own code, the driver's message
         $info = $e->errorInfo ?? [];
-        $state = isset($info[0]) && \is_string($info[0]) ? $info[0] : '';
-        $code = isset($info[1]) && \is_int($info[1]) ? $info[1] : 0;
-        $message = isset($info[2]) && \is_string($info[2]) ? $info[2] : '';
 
         return match ($db->getDriverName()) {
             // 'filestorage_file.PRIMARY' on MySQL 8, 'PRIMARY' on MariaDB
-            'mysql' => $code === self::MYSQL_DUPLICATE_ENTRY
-                && preg_match("/['.]PRIMARY'/", $message) === 1,
-            'pgsql' => $state === self::PGSQL_UNIQUE_VIOLATION
-                && preg_match('/"[^"\n]*_pkey"/', $message) === 1,
-            'sqlite' => $code === self::SQLITE_CONSTRAINT
-                && preg_match('/\AUNIQUE constraint failed: [^\s,]+\.id\z/', $message) === 1,
+            'mysql' => self::answers($info, self::DRIVER_CODE, self::MYSQL_DUPLICATE_ENTRY)
+                && self::names($info, "/['.]PRIMARY'/"),
+            'pgsql' => self::answers($info, self::SQLSTATE, self::PGSQL_UNIQUE_VIOLATION)
+                && self::names($info, '/"[^"\n]*_pkey"/'),
+            'sqlite' => self::answers($info, self::DRIVER_CODE, self::SQLITE_CONSTRAINT)
+                && self::names($info, '/\AUNIQUE constraint failed: [^\s,]+\.id\z/'),
             default => false,
         };
+    }
+
+    /**
+     * @param array<array-key, mixed> $info
+     */
+    private static function answers(array $info, int $index, int|string $expected): bool
+    {
+        return \array_key_exists($index, $info) && $info[$index] === $expected;
+    }
+
+    /**
+     * @param array<array-key, mixed> $info
+     * @param non-empty-string $pattern
+     */
+    private static function names(array $info, string $pattern): bool
+    {
+        return isset($info[self::MESSAGE]) && \is_string($info[self::MESSAGE])
+            && preg_match($pattern, $info[self::MESSAGE]) === 1;
     }
 }

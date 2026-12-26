@@ -57,13 +57,15 @@ delete. Namespace `Rasuvaeff\Yii3FilestorageDb\`. Full API reference:
 7. **`filestorage:deduplicate` is dry-run by default and never deletes the old
    object.** The row is repointed and the object it used to point at becomes an
    orphan for `filestorage:gc --orphans --apply`; deleting it inside the
-   migration would race readers still holding the old path. Its `--scope` must
-   equal what the application passes to `DeduplicatingStorageFactory::create()`,
-   or every migrated row lands on a key no future upload will ever join. Under
+   migration would race readers still holding the old path. Its `--scope` and
+   `--max-bytes` default to the `deduplication` params — the values the running
+   storage uses; a scope that differs lands every migrated row on a key no
+   future upload will ever join. `--limit` and `--max-bytes` are positive whole
+   numbers; "no limit" is `maxBytes => null` in the params. Under
    tenancy the reclaim step moves: `gc --orphans` refuses while a scope provider
    is bound, so migrate per tenant and sweep once with the provider unbound.
-   With no provider bound it refuses while any row carries a `scope_id`
-   (`DbRepository::hasTenantRows()`), unless `--scope=global`.
+   With no provider bound it refuses while any row carries a `scope_id`,
+   unless `--scope=global`.
 
 8. **Sizes are counted while hashing, never read off the row.** `Upload::size()`
    is null for a body that never declares its length, and a row's recorded size
@@ -71,8 +73,8 @@ delete. Namespace `Rasuvaeff\Yii3FilestorageDb\`. Full API reference:
    every later add of that content fail on the size check.
 
    An empty read ends the hashing pass only at EOF; before it, it is a stalled
-   source and a failure (`AddException` from `add()`, a failed row in the
-   command) — never the end of the body.
+   source and a failure (core's `UploadFailedException` from `add()`, a failed
+   row in the command) — never the end of the body.
 
 9. **`DeduplicatingStorage` and `filestorage:deduplicate` must compute the same
    content key.** Same `DedupScope`, same key generator, same `ExtensionMap`:
@@ -128,7 +130,16 @@ delete. Namespace `Rasuvaeff\Yii3FilestorageDb\`. Full API reference:
   for the id `ABC`. The primary key keeps its collation
   (`filestorage_attachment.file_id` references it), so on those servers two
   ids differing only in case cannot both exist — the second insert throws
-  `IntegrityException`.
+  `FileIdConflictException`, the same exception as for another tenant's id.
+- Deduplication is configured in one place: the `deduplication` params
+  (`scope`, `maxBytes`, `reservationTtl`, `deleteGracePeriod`), which become
+  one `DedupSettings` for the factory and the command. The application's
+  override is `fn (DeduplicatingStorageFactory $f) => $f->create()`.
+- Under `globalMaintenanceAccess` the DI ids `MaintenanceRepositoryInterface`
+  and `BlobLedgerInterface` see every tenant. Application code in that
+  container injects `DbRepository` / `DbBlobLedger`.
+- Supported databases are a closed list: SQLite, MySQL 8.0.17+, MariaDB 10.4+,
+  PostgreSQL.
 - A malformed row throws `InvalidFileRowException`. Never coerce values until
   `File::create()` stops refusing.
 - Table names come from typed value objects because `yiisoft/db-migration`
