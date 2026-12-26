@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+- **Upgrading:** run `migrate:up` on MySQL/MariaDB — see `UPGRADE.md`.
+- **Fixed:** on MySQL and MariaDB a file id was compared by the column's default collation, which ignores case and accents (MariaDB's also trailing spaces): `find('ABC')` returned the row `abc`, `delete('ABC')` deleted it, `updateContentHash('ABC')` rewrote its hash, `DbScopedFileResolver::findInScope('ABC')` served it, and `save()` of a file with the id `ABC` overwrote it. Every statement that picks a row by id now adds `CAST(id AS BINARY) = :id` beside `id = :id` on the MySQL driver; the plain predicate still resolves through the primary key (`EXPLAIN` on MySQL 8.4 and MariaDB 11.8). No migration: `filestorage_attachment.file_id` references the column. PostgreSQL and SQLite compared exactly already.
+- **Documented limitation:** on MySQL and MariaDB two file ids that differ only in case cannot both exist — the primary key keeps its collation. Saving the second one leaves the first untouched and throws `Yiisoft\Db\Exception\IntegrityException` (`AddException` from `add()`), never a silent overwrite. The bundled id generators produce lowercase UUIDs, so only a custom generator can run into it.
+- **Fixed:** `description` and `metadata` are `TEXT` on MySQL and MariaDB, which ends at 65,535 bytes — a longer value was refused with error 1406 in strict mode (MariaDB: 1366 when the part that does not fit is multi-byte) while PostgreSQL and SQLite stored it. New migration `M261226000000WidenFilestorageFileTextColumns` widens both to `LONGTEXT` in one `ALTER TABLE`; it skips a column already widened, never narrows, and does nothing on PostgreSQL and SQLite. It rebuilds the table and blocks writes meanwhile (`UPGRADE.md`). The code works on an unmigrated table.
+
 ## 0.4.0 — 2026-11-28
 
 Pre-1.0 review fixes (#16).

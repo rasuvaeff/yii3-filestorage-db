@@ -49,6 +49,15 @@ backend's) or `FileScopeProviderInterface` (the application's).
 8. Timestamps are `Y-m-d\TH:i:s.uP` text normalised to UTC. Microseconds are
    part of the contract; string order must equal chronological order.
 9. A malformed row throws `InvalidFileRowException`; it is never coerced.
+10. **A file id is matched byte for byte.** On the MySQL driver every statement
+    that picks a row by id adds `CAST(id AS BINARY) = :id` beside `id = :id`
+    (`ExactId`, internal) — the column's default collation ignores case and
+    accents. The primary key still compares by that collation, so **on MySQL
+    and MariaDB two ids differing only in case cannot both exist**: saving
+    `ABC` while `abc` exists leaves `abc` untouched and throws
+    `Yiisoft\Db\Exception\IntegrityException`. PostgreSQL and SQLite store
+    both. The bundled id generators produce lowercase UUIDs; only a custom
+    `IdGeneratorInterface` can run into it.
 
 ## Migrations
 
@@ -70,6 +79,11 @@ a binary NO PAD collation on MySQL/MariaDB (`utf8mb4_0900_bin` on MySQL
 8.0.17+, `utf8mb4_nopad_bin` on MariaDB; `RuntimeException` on older MySQL):
 case, accents and trailing spaces count (`utf8mb4_bin` is PAD SPACE). Rebuilds
 the table (writes wait), needs `ROW_FORMAT=DYNAMIC`; no-op elsewhere.
+`M261226000000WidenFilestorageFileTextColumns` (0.4.1) → `description` and
+`metadata` from `TEXT` (65,535 bytes; a longer value is error 1406, on MariaDB
+1366 for multi-byte text) to `LONGTEXT` on MySQL/MariaDB, in one `ALTER TABLE`.
+Skips a column already widened, never narrows (`down()` is a no-op), rebuilds
+the table (writes wait); no-op on PostgreSQL/SQLite. The code works without it.
 
 No `reference_count` column: a reference is a `filestorage_file` row with the
 blob's id, and guards ask `NOT EXISTS`. No foreign keys.
@@ -119,7 +133,10 @@ of `$directories`. One parameterized statement per 200 directories
 case variants before the exact check). Scoped like every other statement.
 
 `save()` is a scoped update falling through to an insert — not an upsert, which
-would match on the primary key alone and hand a row to another tenant.
+would match on the primary key alone and hand a row to another tenant. An id
+that belongs to another tenant, or (MySQL/MariaDB) differs from an existing one
+only in case, accents or trailing spaces, fails the insert with
+`Yiisoft\Db\Exception\IntegrityException`; the existing row is not touched.
 
 ### `DbScopedFileResolver`
 
@@ -130,7 +147,8 @@ $resolver->findInScope(string $id, ?string $scopeId): ?File;
 ```
 
 Both values in one query. No code path here queries by id alone. Agrees with
-`DbRepository`: null never means "every tenant".
+`DbRepository`: null never means "every tenant", and the id is matched byte for
+byte.
 
 ### `DbBlobLedger`
 

@@ -1,5 +1,23 @@
 # Upgrade
 
+## 0.4.0 → 0.4.1
+
+1. **MySQL and MariaDB: run `./yii migrate:up`.** `M261226000000WidenFilestorageFileTextColumns` changes
+   `filestorage_file.description` and `metadata` from `TEXT` to `LONGTEXT`. `TEXT` ends at 65,535 bytes: a longer
+   description or metadata document was refused with error 1406 in strict mode (MariaDB reports 1366 when the part
+   that does not fit is multi-byte) and cut outside it. The migration does nothing on PostgreSQL and SQLite, nor to a
+   column you already widened; `migrate:down` keeps the wider columns.
+   - **The table is locked for writes while it is rebuilt.** Both columns change in one `ALTER TABLE`, which copies
+     `filestorage_file` once; uploads and deletions wait for it. Run it in a maintenance window on a large table.
+   - The order against the code deploy does not matter: 0.4.1 works on an unmigrated table, with the old limit.
+2. **Nothing to do, but know it: file ids are compared byte for byte.** On MySQL and MariaDB `find()`, `delete()`,
+   `save()`, `updateContentHash()` and `DbScopedFileResolver::findInScope()` used to match an id that differed from
+   the stored one only in case or accents (on MariaDB also in trailing spaces): `find('ABC')` returned the row `abc`,
+   and `save()` of `ABC` overwrote it. They are exact now, on every engine. The primary key keeps the column's
+   collation, so two such ids still cannot both exist on MySQL and MariaDB: saving the second one leaves the first
+   untouched and throws `Yiisoft\Db\Exception\IntegrityException` (`AddException` from `add()`). The bundled id
+   generators produce lowercase UUIDs; check a custom `IdGeneratorInterface` whose ids differ only in case.
+
 ## 0.3.x → 0.4.0
 
 1. **Run `./yii migrate:up`.** On MySQL/MariaDB the new

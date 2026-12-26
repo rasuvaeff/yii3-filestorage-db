@@ -118,6 +118,13 @@ delete. Namespace `Rasuvaeff\Yii3FilestorageDb\`. Full API reference:
   `COMPACT` row format. The non-unique `(store_name, relative_path)` index on
   the file table gets away with a 191-character prefix on MySQL; on PostgreSQL
   it needs `varchar_pattern_ops` or `LIKE 'x%'` ignores it.
+- A file row is looked up by id through `ExactId::condition()`, never a bare
+  `['id' => $id]`: MySQL's and MariaDB's default collations ignore case and
+  accents, so the bare predicate finds, deletes and overwrites the row `abc`
+  for the id `ABC`. The primary key keeps its collation
+  (`filestorage_attachment.file_id` references it), so on those servers two
+  ids differing only in case cannot both exist — the second insert throws
+  `IntegrityException`.
 - A malformed row throws `InvalidFileRowException`. Never coerce values until
   `File::create()` stops refusing.
 - Table names come from typed value objects because `yiisoft/db-migration`

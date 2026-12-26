@@ -11,12 +11,16 @@ use Rasuvaeff\Yii3FilestorageDb\Migration\M260807000000CreateFilestorageFileTabl
 use Rasuvaeff\Yii3FilestorageDb\Migration\M260807000001CreateFilestorageBlobTables;
 use Rasuvaeff\Yii3FilestorageDb\Migration\M261127000000AddFilestorageFileStorePathIndex;
 use Rasuvaeff\Yii3FilestorageDb\Migration\M261128000000MakeFilestorageFileScopeIdCaseSensitive;
+use Rasuvaeff\Yii3FilestorageDb\Migration\M261226000000WidenFilestorageFileTextColumns;
+use Rasuvaeff\Yii3FilestorageDb\Tests\Support\InterceptingConnection;
 use Testo\Assert;
 use Testo\Codecov\Covers;
+use Testo\Data\DataProvider;
 use Testo\Lifecycle\AfterTest;
 use Testo\Lifecycle\BeforeTest;
 use Testo\Test;
 use Yiisoft\Db\Cache\SchemaCache;
+use Yiisoft\Db\Command\CommandInterface;
 use Yiisoft\Db\Connection\ConnectionInterface;
 use Yiisoft\Db\Migration\Informer\NullMigrationInformer;
 use Yiisoft\Db\Migration\MigrationBuilder;
@@ -29,6 +33,7 @@ use Yiisoft\Test\Support\SimpleCache\MemorySimpleCache;
 #[Covers(M260807000001CreateFilestorageBlobTables::class)]
 #[Covers(M261127000000AddFilestorageFileStorePathIndex::class)]
 #[Covers(M261128000000MakeFilestorageFileScopeIdCaseSensitive::class)]
+#[Covers(M261226000000WidenFilestorageFileTextColumns::class)]
 final class MigrationTest
 {
     private ConnectionInterface $db;
@@ -216,12 +221,120 @@ final class MigrationTest
         Assert::same($this->db->getTableSchema('filestorage_file', true)?->getColumn('scope_id')?->getDbType(), $before);
     }
 
+    /**
+     * `TEXT` ends at 65,535 bytes on MySQL and MariaDB. Both columns go into
+     * one `ALTER TABLE`, because each one would rebuild the table. The live
+     * servers run the real statement in `CrossDatabaseMigrationTest`; SQLite
+     * has no `MODIFY`, so here it is recorded instead of executed.
+     */
+    public function onMysqlBothTextColumnsAreWidenedInOneStatement(): void
+    {
+        (new M260807000000CreateFilestorageFileTable())->up($this->builder);
+
+        Assert::same(
+            $this->widen(driver: 'mysql'),
+            ['ALTER TABLE "filestorage_file" MODIFY "description" LONGTEXT NULL, MODIFY "metadata" LONGTEXT NOT NULL'],
+        );
+    }
+
+    /**
+     * A column somebody widened by hand is not rebuilt again and never
+     * narrowed; only what is still `text` is touched, and a column that is
+     * not there at all is not an error.
+     *
+     * @param list<string> $expected
+     */
+    #[DataProvider('partlyWideProvider')]
+    public function aColumnThatIsAlreadyWideIsLeftAlone(string $columns, array $expected): void
+    {
+        $this->db->createCommand("CREATE TABLE app_files (id varchar(64) PRIMARY KEY, {$columns})")->execute();
+
+        Assert::same($this->widen(driver: 'mysql', table: new FileTableName('app_files')), $expected);
+    }
+
+    public static function partlyWideProvider(): iterable
+    {
+        yield 'description already longtext' => [
+            'description longtext, metadata text NOT NULL',
+            ['ALTER TABLE "app_files" MODIFY "metadata" LONGTEXT NOT NULL'],
+        ];
+        yield 'metadata already mediumtext' => [
+            'description text, metadata mediumtext NOT NULL',
+            ['ALTER TABLE "app_files" MODIFY "description" LONGTEXT NULL'],
+        ];
+        yield 'both longtext' => ['description longtext, metadata longtext NOT NULL', []];
+        yield 'both mediumtext' => ['description mediumtext, metadata mediumtext NOT NULL', []];
+        yield 'no description column' => [
+            'metadata text NOT NULL',
+            ['ALTER TABLE "app_files" MODIFY "metadata" LONGTEXT NOT NULL'],
+        ];
+    }
+
+    /**
+     * The schema is read afresh: a cache filled before somebody widened the
+     * columns by hand still says `text`, and trusting it rebuilds the table
+     * for nothing.
+     */
+    public function aStaleSchemaCacheIsNotTrusted(): void
+    {
+        $this->db->createCommand(
+            'CREATE TABLE app_files (id varchar(64) PRIMARY KEY, description text, metadata text NOT NULL)',
+        )->execute();
+        Assert::same($this->db->getTableSchema('app_files')?->getColumn('metadata')?->getDbType(), 'text');
+
+        $this->db->createCommand('DROP TABLE app_files')->execute();
+        $this->db->createCommand(
+            'CREATE TABLE app_files (id varchar(64) PRIMARY KEY, description longtext, metadata longtext NOT NULL)',
+        )->execute();
+        // the premise: the cache still describes the table that is gone
+        Assert::same($this->db->getTableSchema('app_files')?->getColumn('metadata')?->getDbType(), 'text');
+
+        Assert::same($this->widen(driver: 'mysql', table: new FileTableName('app_files')), []);
+    }
+
+    /**
+     * PostgreSQL and SQLite do not limit `text`: nothing is executed there,
+     * nor for a table that does not exist, nor on the way down — narrowing a
+     * widened column could cut stored data.
+     */
+    public function theWideningMigrationDoesNothingElsewhere(): void
+    {
+        Assert::same($this->widen(driver: 'mysql'), []);
+
+        (new M260807000000CreateFilestorageFileTable())->up($this->builder);
+
+        Assert::same($this->widen(driver: null), []);
+        Assert::same($this->widen(driver: 'pgsql'), []);
+        Assert::same($this->widen(driver: 'mysql', down: true), []);
+    }
+
     public function theStorePathIndexFollowsTheTableName(): void
     {
         (new M260807000000CreateFilestorageFileTable(new FileTableName('app_files')))->up($this->builder);
         (new M261127000000AddFilestorageFileStorePathIndex(new FileTableName('app_files')))->up($this->builder);
 
         Assert::same($this->indexColumns('app_files', 'idx_app_files_store_path'), ['store_name', 'relative_path']);
+    }
+
+    /**
+     * @return list<string> What the migration executes when the connection reports this driver.
+     */
+    private function widen(?string $driver, FileTableName $table = new FileTableName(), bool $down = false): array
+    {
+        $connection = new InterceptingConnection($this->db);
+        $connection->driverName = $driver;
+        $statements = [];
+        $connection->onCreateCommand = function (?string $sql) use (&$statements): CommandInterface {
+            $statements[] = (string) $sql;
+
+            return $this->db->createCommand('SELECT 1');
+        };
+
+        $builder = new MigrationBuilder(db: $connection, informer: new NullMigrationInformer());
+        $migration = new M261226000000WidenFilestorageFileTextColumns($table);
+        $down ? $migration->down($builder) : $migration->up($builder);
+
+        return $statements;
     }
 
     /**

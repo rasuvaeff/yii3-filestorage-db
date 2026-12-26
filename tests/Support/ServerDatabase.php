@@ -8,6 +8,7 @@ use Rasuvaeff\Yii3FilestorageDb\Migration\M260807000000CreateFilestorageFileTabl
 use Rasuvaeff\Yii3FilestorageDb\Migration\M260807000001CreateFilestorageBlobTables;
 use Rasuvaeff\Yii3FilestorageDb\Migration\M261127000000AddFilestorageFileStorePathIndex;
 use Rasuvaeff\Yii3FilestorageDb\Migration\M261128000000MakeFilestorageFileScopeIdCaseSensitive;
+use Rasuvaeff\Yii3FilestorageDb\Migration\M261226000000WidenFilestorageFileTextColumns;
 use Yiisoft\Db\Cache\SchemaCache;
 use Yiisoft\Db\Connection\ConnectionInterface;
 use Yiisoft\Db\Migration\Informer\NullMigrationInformer;
@@ -99,6 +100,7 @@ final readonly class ServerDatabase
         (new M260807000001CreateFilestorageBlobTables())->up($builder);
         (new M261127000000AddFilestorageFileStorePathIndex())->up($builder);
         (new M261128000000MakeFilestorageFileScopeIdCaseSensitive())->up($builder);
+        (new M261226000000WidenFilestorageFileTextColumns())->up($builder);
     }
 
     public static function drop(ConnectionInterface $db): void

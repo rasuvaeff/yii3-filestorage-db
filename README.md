@@ -85,6 +85,16 @@ there. It only makes comparison stricter, so it cannot fail on existing rows;
 on SQLite and PostgreSQL it does nothing. On MySQL and MariaDB it rebuilds the
 table and blocks writes to it meanwhile — see [UPGRADE.md](UPGRADE.md).
 
+`M261226000000…` (0.4.1) widens `filestorage_file.description` and `metadata`
+from `TEXT` to `LONGTEXT` on MySQL and MariaDB. `TEXT` ends at 65,535 bytes
+there: a longer description or metadata document was refused with error 1406
+in strict mode (MariaDB reports 1366 when the part that does not fit is
+multi-byte) and cut outside it, while PostgreSQL and SQLite stored it whole. A
+column you already widened is left alone, and on PostgreSQL and SQLite the
+migration does nothing. It rebuilds the table once and blocks writes to it
+meanwhile — see [UPGRADE.md](UPGRADE.md). The code does not depend on it: an
+unmigrated table keeps working, with the old limit.
+
 > **`yiisoft/db-migration` ^2.1 is a hard requirement.** On 2.0.x this exact
 > registration silently found nothing: namespace resolution matched a
 > *neighbouring* namespace as if it were a parent, landed in the core package's
@@ -524,8 +534,10 @@ unknown blobs left out.
 | Decision | Why |
 |---|---|
 | Timestamps are `Y-m-d\TH:i:s.uP` text, normalised to UTC | Microseconds survive (a truncating column would break `File`'s round-trip contract), and the ledger compares deadlines as strings — which only agrees with chronological order when every row carries the same offset |
-| `metadata` is JSON in a text column | The shape is a flat `array<string, scalar\|null>` and nothing queries inside it, so a native JSON column would buy nothing and cost portability |
+| `metadata` is JSON in a text column | The shape is a flat `array<string, scalar\|null>` and nothing queries inside it, so a native JSON column would buy nothing and cost portability. `LONGTEXT` on MySQL and MariaDB since 0.4.1, like `description`: plain `TEXT` ends at 65,535 bytes there |
 | `save()` is a scoped update falling through to an insert, not an upsert | An upsert matches on the primary key alone, so another tenant's row would be silently taken over. Ids are unguessable, but "unguessable" is not a boundary |
+| A file id is matched byte for byte on every engine | MySQL's and MariaDB's default collations ignore case and accents (MariaDB's also trailing spaces), so `find('ABC')` used to return the row `abc`, `delete('ABC')` removed it and `save()` of `ABC` overwrote it. Every statement that picks a row by id now adds `CAST(id AS BINARY) = :id` beside `id = :id` on the MySQL driver; the plain predicate still resolves through the primary key. The column keeps its collation — `filestorage_attachment.file_id` references it |
+| On MySQL and MariaDB two ids that differ only in case cannot both exist | The primary key still compares by the column's collation. Saving `ABC` while `abc` exists leaves `abc` untouched and fails with `Yiisoft\Db\Exception\IntegrityException` (`add()` wraps it in `AddException`) — the same failure as an id that belongs to another tenant. PostgreSQL and SQLite store both. The bundled id generators produce lowercase UUIDs, so only a custom `IdGeneratorInterface` can run into it |
 | A malformed row is an exception, not a coerced `File` | `InvalidFileRowException`. Coercing until `File::create()` stops refusing turns a corrupted row into a plausible record pointing at the wrong object |
 | The blob primary key is `sha256(store:path)` | A unique index over the pair would need the whole 512-character path in the key (a prefix cannot enforce uniqueness), which MySQL refuses under the `COMPACT` row format, and a derived key makes two writers racing to create one blob collide on the primary key instead of producing two rows |
 
