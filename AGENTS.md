@@ -24,7 +24,8 @@ migrations under `src/Migration/`, and `Exception\InvalidFileRowException`,
 `ContentKeyCheck`, `ExactCollation`, `ExactId` and `DuplicateId` are
 `@internal` classes. `@internal` at method level, and out of the docs: the
 ledger's plumbing — `DbRepository::findBlobRowId()`, `::hasTenantRows()`,
-`save()`'s `$blob` parameter, `DbBlobLedger::sharesConnectionWith()`.
+`::repoint()`, `save()`'s `$blob` parameter,
+`DbBlobLedger::sharesConnectionWith()`, `::repoint()`.
 `findMany()` and `usesConnection()` are public API.
 
 DI wiring: `config/di.php` binds the four contracts above, the three table
@@ -194,6 +195,12 @@ MSI without any test getting worse.
   the first, and every underflow guard only detects drift after it happened.
 - **Shared bytes are never deleted inside a request.** `releaseFile()` and
   `release()` only *schedule*. Only a collector holding a lease deletes.
+- **`filestorage:deduplicate` writes through `DbBlobLedger::repoint()`, never
+  `commit()`.** The command holds a copy of the row for as long as a page of
+  objects takes to copy, and `commit()` saves the whole row and inserts a
+  missing one: an edit was reverted and a removed file came back. `repoint()`
+  is one guarded `UPDATE` of `DbRepository::CONTENT_COLUMNS` with the old
+  `store_name` and `relative_path` in the `WHERE`.
 - **`filestorage:deduplicate` leaves the old object behind, deliberately.** The
   row is repointed and the object it used to point at becomes an orphan for
   `filestorage:gc --orphans`. Deleting it inside the migration would race the

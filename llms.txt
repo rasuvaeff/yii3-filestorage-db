@@ -325,6 +325,10 @@ ledger-managed content keys. Bound by this package and named in
 | `--after` / `--limit` | — / 1000 | Cursor and batch. Prints the last id reached. `--limit`: a positive whole number |
 | `--max-bytes` | `deduplication.maxBytes` | Above it a row keeps its unique object, as a live add would. A positive whole number; "no limit" is `maxBytes => null` in params |
 
+Safe beside a running application: only the columns that describe the bytes
+change, and a row removed or moved since it was read fails instead of coming
+back.
+
 `--limit` and `--max-bytes`: `0`, negatives and non-numbers (`100MB`) are
 refused (`InvalidOptionException`, "must be a positive whole number"), as in
 core's commands.

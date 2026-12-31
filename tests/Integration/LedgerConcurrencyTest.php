@@ -6,6 +6,8 @@ namespace Rasuvaeff\Yii3FilestorageDb\Tests\Integration;
 
 use DateTimeImmutable;
 use Rasuvaeff\Yii3Filestorage\Exception\BlobBusyException;
+use Rasuvaeff\Yii3Filestorage\Exception\LedgerException;
+use Rasuvaeff\Yii3Filestorage\File;
 use Rasuvaeff\Yii3Filestorage\Store\BlobId;
 use Rasuvaeff\Yii3Filestorage\Store\BlobState;
 use Rasuvaeff\Yii3FilestorageDb\DbBlobLedger;
@@ -142,6 +144,54 @@ final class LedgerConcurrencyTest
         Assert::null($this->alice->claimForDeletion($this->at('02:00'), $this->at('02:05')));
         Assert::same($this->alice->find($this->blob())?->state, BlobState::Active);
         Assert::same($this->bobFiles->find('b')?->id, 'b');
+    }
+
+    /**
+     * `filestorage:deduplicate` holds a copy of the row while it copies the
+     * object. What another connection does to the row meanwhile stays.
+     */
+    public function repointingARowKeepsAnEditAndNeverBringsARemovedRowBack(): void
+    {
+        foreach (['edited', 'removed'] as $id) {
+            $this->aliceFiles->save($this->uniqueFile($id, 'old text'));
+        }
+        $edited = $this->aliceFiles->find('edited');
+        $removed = $this->aliceFiles->find('removed');
+        $forEdited = $this->alice->reserve($this->blob(), self::HASH, 12, $this->at('00:10'));
+        $forRemoved = $this->alice->reserve($this->blob(), self::HASH, 12, $this->at('00:10'));
+
+        $this->bobFiles->save($this->uniqueFile('edited', 'new text'));
+        Assert::true($this->bobFiles->delete('removed'));
+
+        $this->alice->repoint($forEdited, $edited, SqliteDatabase::file('edited'), SqliteDatabase::graceEnd());
+        $refused = null;
+
+        try {
+            $this->alice->repoint($forRemoved, $removed, SqliteDatabase::file('removed'), SqliteDatabase::graceEnd());
+        } catch (LedgerException $e) {
+            $refused = $e;
+        }
+
+        Assert::same($this->bobFiles->find('edited')?->description, 'new text');
+        Assert::same($this->bobFiles->find('edited')?->relativePath, $this->blob()->relativePath());
+        Assert::same($refused?->getMessage(), 'File "removed" was removed or moved while it was being migrated');
+        Assert::null($this->bobFiles->find('removed'));
+        Assert::same($this->alice->find($this->blob())?->referenceCount, 1);
+        Assert::same($this->alice->find($this->blob())?->reservationCount, 1);
+    }
+
+    private function uniqueFile(string $id, string $description): File
+    {
+        return File::create(
+            id: $id,
+            storeName: 'upload',
+            groupName: 'common',
+            relativePath: 'unique/' . $id . '/original.txt',
+            originalName: 'a.txt',
+            size: 12,
+            createdAt: $this->at('00:00'),
+            description: $description,
+        );
     }
 
     /**

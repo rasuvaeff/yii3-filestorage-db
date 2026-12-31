@@ -151,6 +151,42 @@ final readonly class DbBlobLedger implements BlobLedgerBatchLookupInterface
     #[Override]
     public function commit(BlobReservation $reservation, File $file, DateTimeImmutable $deleteAfter): void
     {
+        $this->refer($reservation, $file, $deleteAfter, function () use ($file, $reservation): void {
+            $this->repository->save($file, $reservation->blob);
+        });
+    }
+
+    /**
+     * `commit()` for a file that has a row already: repoints it from the
+     * object it was read with, `$seen`, to the reserved blob.
+     *
+     * Hashing and publishing take time, and `commit()` writes the whole row:
+     * a description edited meanwhile went back to the old text, and a file
+     * removed meanwhile came back. This one changes only the columns that
+     * describe the bytes, and only while the row still points at `$seen`.
+     *
+     * @internal Used by `filestorage:deduplicate`.
+     *
+     * @throws LedgerException When the row was removed or repointed since, or
+     *         for the reasons `commit()` throws it.
+     */
+    public function repoint(BlobReservation $reservation, File $seen, File $shared, DateTimeImmutable $deleteAfter): void
+    {
+        $this->refer($reservation, $shared, $deleteAfter, function () use ($seen, $shared, $reservation): void {
+            if (!$this->repository->repoint($seen, $shared, $reservation->blob)) {
+                throw new LedgerException("File \"{$seen->id}\" was removed or moved while it was being migrated");
+            }
+        });
+    }
+
+    /**
+     * Turns a reservation into the reference `$write` stores in the file's
+     * row, in one transaction.
+     *
+     * @param Closure(): void $write
+     */
+    private function refer(BlobReservation $reservation, File $file, DateTimeImmutable $deleteAfter, Closure $write): void
+    {
         $id = BlobRowId::for($reservation->blob);
 
         if (
@@ -162,7 +198,7 @@ final readonly class DbBlobLedger implements BlobLedgerBatchLookupInterface
             );
         }
 
-        $this->transaction(function () use ($id, $reservation, $file, $deleteAfter): void {
+        $this->transaction(function () use ($id, $reservation, $file, $deleteAfter, $write): void {
             $released = $this->db->createCommand()
                 ->delete($this->reservations, ['token' => $reservation->token->value, 'blob_id' => $id])
                 ->execute();
@@ -183,7 +219,7 @@ final readonly class DbBlobLedger implements BlobLedgerBatchLookupInterface
             // reference, invisible to the collector and to the orphan sweep.
             $previous = $this->repository->findBlobRowId($file->id);
 
-            $this->repository->save($file, $reservation->blob);
+            $write();
 
             // Guarded and counted, like every other transition here. Without
             // it this update cannot tell "activated" from "the blob row is
