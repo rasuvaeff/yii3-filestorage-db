@@ -46,7 +46,9 @@ backend's) or `FileScopeProviderInterface` (the application's).
    affected-row count. Never `SELECT` then `UPDATE`. The ledger's own
    transactions run at READ COMMITTED on the MySQL driver (MariaDB 11.6.2+
    fails a REPEATABLE READ read-then-update with error 1020); inside an
-   application transaction that 1020 is a `LedgerException`.
+   application transaction that 1020 is a `LedgerException`. Dropping a holder
+   locks the blob row first, so the last two holders going at once still
+   schedule the blob.
 6. **The ledger writes file rows through `DbRepository`, never itself.** Its
    own `DELETE ... WHERE id = :id` would bypass the tenant predicate.
 7. **`yiisoft/db-migration` ^2.1**, not ^2.0: on 2.0.x `setSourceNamespaces()`

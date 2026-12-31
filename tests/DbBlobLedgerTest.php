@@ -20,6 +20,7 @@ use Rasuvaeff\Yii3FilestorageDb\PositiveInterval;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\FixedScope;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\InterceptingConnection;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\SqliteDatabase;
+use Rasuvaeff\Yii3FilestorageDb\Tests\Support\StatementRecorder;
 use Testo\Assert;
 use Testo\Codecov\Covers;
 use Testo\Data\DataProvider;
@@ -895,7 +896,8 @@ final class DbBlobLedgerTest
 
     /**
      * Review pass 2 N-B1: every transaction the ledger owns runs at READ
-     * COMMITTED on the MySQL driver, and on no other.
+     * COMMITTED on the MySQL driver, and on no other. The two that drop a
+     * holder lock the blob row, which SQLite's query builder refuses.
      */
     public function theLedgersOwnTransactionsRunAtReadCommittedOnMysqlOnly(): void
     {
@@ -904,10 +906,21 @@ final class DbBlobLedgerTest
         $connection->driverName = 'mysql';
 
         $ledger->commit($this->reserveWith($ledger), SqliteDatabase::file('a'), SqliteDatabase::graceEnd());
-        $ledger->release($this->reserveWith($ledger), $this->at('01:00'));
-        $ledger->releaseFile('a', $this->at('01:00'));
+        $reservation = $this->reserveWith($ledger);
+        $locks = 0;
+        foreach ([
+            fn() => $ledger->release($reservation, $this->at('01:00')),
+            fn() => $ledger->releaseFile('a', $this->at('01:00')),
+        ] as $drop) {
+            try {
+                $drop();
+            } catch (\Yiisoft\Db\Exception\NotSupportedException) {
+                ++$locks;
+            }
+        }
         $ledger->expireReservations($this->at('00:00'), $this->at('01:00'));
 
+        Assert::same($locks, 2);
         Assert::same($connection->isolationLevels, array_fill(0, 6, TransactionInterface::READ_COMMITTED));
 
         $connection->driverName = null;
@@ -915,6 +928,20 @@ final class DbBlobLedgerTest
         $ledger->expireReservations($this->at('00:00'), $this->at('01:00'));
 
         Assert::same($connection->isolationLevels, [null]);
+    }
+
+    /**
+     * Two sweeps at once lock the blobs in one order, or they deadlock.
+     */
+    public function theExpirySweepTakesTheBlobsInOneOrder(): void
+    {
+        $connection = new InterceptingConnection($this->database->db);
+        $ledger = $this->ledgerOver($connection);
+        $recorder = new StatementRecorder($connection);
+
+        $ledger->expireReservations($this->at('00:00'), $this->at('01:00'));
+
+        Assert::string($recorder->statements()[0])->contains('ORDER BY "blob_id"');
     }
 
     /**

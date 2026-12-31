@@ -343,6 +343,8 @@ final readonly class DbBlobLedger implements BlobLedgerBatchLookupInterface
                 ->distinct()
                 ->from($this->reservations)
                 ->where(['<=', 'expires_at', $at])
+                // each blob is locked below: two sweeps must lock them in one order
+                ->orderBy(['blob_id' => \SORT_ASC])
                 ->all();
 
             $count = $this->db->createCommand()
@@ -663,10 +665,18 @@ final readonly class DbBlobLedger implements BlobLedgerBatchLookupInterface
      * more: a blob under a deletion lease must keep it. Only the holder, or
      * the expiry, decides what happens to that one next.
      *
+     * The blob row is locked first. Two transactions that drop the last two
+     * holders at once each still see the holder the other one has deleted and
+     * not committed: neither would schedule the blob, and nothing collects it
+     * afterwards. With the lock the second one waits, and its UPDATE, a new
+     * statement at READ COMMITTED, sees what the first one committed.
+     *
      * @param non-empty-string $id
      */
     private function scheduleIfUnused(string $id, DateTimeImmutable $deleteAfter): void
     {
+        $this->currentBlobRow($id);
+
         $this->db->createCommand()->update(
             $this->blobs,
             [
