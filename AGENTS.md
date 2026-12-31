@@ -177,6 +177,10 @@ MSI without any test getting worse.
   `LedgerConcurrencyTest` commits a second writer inside the ledger's
   transaction through `InterleavingScope` (the repository asks for the scope
   once per statement).
+- **`scheduleIfUnused()` locks the blob row before its guard.** The guard alone
+  is not enough: two transactions dropping the last two holders do not see each
+  other's delete, and the blob leaks for good (#30). Any new way to drop a holder
+  goes through it; a loop over several blobs takes them in `blob_id` order.
 - **`findMany()` is one statement per chunk, with the counts in it.** Correlated
   `COUNT(*)` subqueries over aliased tables; a new form of it belongs in
   `CrossDatabaseMigrationTest` and `LedgerBatchLookupTest` (MySQL under

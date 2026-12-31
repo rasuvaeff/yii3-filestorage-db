@@ -376,7 +376,11 @@ opened, the level cannot be set (`yiisoft/db` sets it only on the outermost
 transaction): there error 1020 surfaces as a `LedgerException` naming the
 cause — an `AddException`/`FileNotRemovedException` from `DeduplicatingStorage` — and
 you retry your transaction or run it at `READ COMMITTED`. PostgreSQL already
-defaults to `READ COMMITTED`; SQLite is left alone. Writes under
+defaults to `READ COMMITTED`; SQLite is left alone. Whoever drops a holder of a
+blob locks its row until the end of the transaction, so that of two simultaneous
+removals the second sees the first and schedules the blob. Call the ledger in a
+`READ COMMITTED` transaction of yours for this to hold: under REPEATABLE READ
+PostgreSQL still answers from the old snapshot after the wait. Writes under
 `READ COMMITTED` need `binlog_format` `ROW` or `MIXED` (the MySQL and MariaDB
 defaults), not `STATEMENT`.
 

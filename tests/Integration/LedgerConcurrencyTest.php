@@ -15,10 +15,12 @@ use Rasuvaeff\Yii3FilestorageDb\Tests\Support\ServerDatabase;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\SqliteDatabase;
 use Testo\Assert;
 use Testo\Codecov\CoversNothing;
+use Testo\Data\DataProvider;
 use Testo\Lifecycle\AfterTest;
 use Testo\Lifecycle\BeforeTest;
 use Testo\Test;
 use Yiisoft\Db\Connection\ConnectionInterface;
+use Yiisoft\Db\Transaction\TransactionInterface;
 use Yiisoft\Test\Support\Clock\StaticClock;
 
 /**
@@ -140,6 +142,75 @@ final class LedgerConcurrencyTest
         Assert::null($this->alice->claimForDeletion($this->at('02:00'), $this->at('02:05')));
         Assert::same($this->alice->find($this->blob())?->state, BlobState::Active);
         Assert::same($this->bobFiles->find('b')?->id, 'b');
+    }
+
+    /**
+     * The last two holders go away at once. Each transaction still sees the
+     * holder the other one has deleted and not committed, so the second has to
+     * wait for the first: otherwise neither schedules the blob and it stays in
+     * the store forever. SQLite serialises writers, there the two just follow
+     * each other.
+     *
+     * @param \Closure(self, DbBlobLedger, string): mixed $first
+     * @param \Closure(self, DbBlobLedger, string): mixed $second
+     */
+    #[DataProvider('holdersProvider')]
+    public function theLastTwoHoldersGoingAtOnceScheduleTheBlob(\Closure $first, \Closure $second): void
+    {
+        foreach (['a', 'b'] as $id) {
+            $this->alice->commit($this->alice->reserve($this->blob(), self::HASH, 12, $this->at('00:10')), SqliteDatabase::file($id), SqliteDatabase::graceEnd());
+        }
+        $dropFirst = $first($this, $this->alice, 'a');
+        $dropSecond = $second($this, $this->bob, 'b');
+        Assert::same($this->alice->find($this->blob())?->state, BlobState::Active);
+
+        if ($this->database !== null) {
+            $dropFirst();
+        } else {
+            $this->second->createCommand(ServerDatabase::engine() === 'pgsql' ? "SET lock_timeout = '300ms'" : 'SET SESSION innodb_lock_wait_timeout = 1')->execute();
+            $transaction = $this->first->beginTransaction(TransactionInterface::READ_COMMITTED);
+            $dropFirst();
+            $waited = false;
+
+            try {
+                $dropSecond();
+            } catch (\Throwable) {
+                $waited = true;
+            }
+            $transaction->commit();
+
+            Assert::true($waited, 'the second one must wait for the first');
+        }
+        $dropSecond();
+
+        $record = $this->alice->find($this->blob());
+        Assert::same($record?->state, BlobState::PendingDelete);
+        Assert::same([$record?->referenceCount, $record?->reservationCount], [0, 0]);
+        Assert::instanceOf($this->alice->claimForDeletion($this->at('02:00'), $this->at('02:05')), \Rasuvaeff\Yii3Filestorage\Store\BlobLease::class);
+    }
+
+    public static function holdersProvider(): iterable
+    {
+        $file = static fn(self $test, DbBlobLedger $ledger, string $id): \Closure => static fn(): bool => $ledger->releaseFile($id, $test->at('01:00'));
+        $reservation = static function (self $test, DbBlobLedger $ledger, string $id): \Closure {
+            $reservation = $ledger->reserve($test->blob(), self::HASH, 12, $test->at('00:10'));
+            $ledger->releaseFile($id, $test->at('01:00'));
+
+            return static fn() => $ledger->release($reservation, $test->at('01:00'));
+        };
+        $expired = static function (self $test, DbBlobLedger $ledger, string $id): \Closure {
+            $ledger->reserve($test->blob(), self::HASH, 12, $test->at('00:10'));
+            $ledger->releaseFile($id, $test->at('01:00'));
+
+            return static fn(): int => $ledger->expireReservations($test->at('00:30'), $test->at('01:00'));
+        };
+
+        yield 'two files' => [$file, $file];
+        yield 'a file and a reservation' => [$file, $reservation];
+        yield 'a reservation and a file' => [$reservation, $file];
+        yield 'two reservations' => [$reservation, $reservation];
+        yield 'a file and an expired reservation' => [$file, $expired];
+        yield 'an expired reservation and a file' => [$expired, $file];
     }
 
     /**

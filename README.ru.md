@@ -380,7 +380,10 @@ REPEATABLE READ MariaDB 11.6.2+ с `innodb_snapshot_isolation=ON` (её дефо
 `LedgerException` с названной причиной — `AddException`/`FileNotRemovedException` из
 `DeduplicatingStorage`, — и вы повторяете свою транзакцию или открываете её с
 `READ COMMITTED`. PostgreSQL и так по умолчанию `READ COMMITTED`; SQLite не
-трогается. Запись под `READ COMMITTED` требует `binlog_format` `ROW` или
+трогается. Кто убирает держателя blob, блокирует его строку до конца транзакции:
+из двух одновременных удалений второе видит первое и планирует удаление blob.
+Чтобы это работало внутри вашей транзакции, открывайте её с `READ COMMITTED`: под
+REPEATABLE READ PostgreSQL и после ожидания отвечает из старого снимка. Запись под `READ COMMITTED` требует `binlog_format` `ROW` или
 `MIXED` (дефолты MySQL и MariaDB), а не `STATEMENT`.
 
 Ключ содержимого строит `ContentAddressedKeyGeneratorInterface` ядра
