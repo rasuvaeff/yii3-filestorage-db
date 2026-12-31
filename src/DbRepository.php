@@ -57,6 +57,18 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface, Bat
      */
     private const int ID_BATCH = 500;
 
+    /**
+     * What `repoint()` writes: the columns that describe the bytes.
+     */
+    private const array CONTENT_COLUMNS = [
+        'external_id',
+        'relative_path',
+        'size',
+        'content_hash',
+        'updated_at',
+        'blob_id',
+    ];
+
     private string $table;
     private FileRowMapper $mapper;
 
@@ -326,6 +338,33 @@ final readonly class DbRepository implements MaintenanceRepositoryInterface, Bat
             ->execute();
 
         return $updated > 0 || $this->row($id) !== null;
+    }
+
+    /**
+     * Moves a row from the object it was read with to a shared one, and
+     * nothing else: one guarded `UPDATE` of the columns that describe the
+     * bytes. The row's description, metadata and group may have been edited
+     * since `$seen` was read, and stay as they are now.
+     *
+     * @internal The ledger's side of `repoint()`.
+     *
+     * @return bool False when the row is gone or points at another object by
+     *         now. It is never inserted.
+     */
+    public function repoint(File $seen, File $shared, BlobId $blob): bool
+    {
+        $row = $this->mapper->toRow($shared, $blob);
+
+        // the path always changes, so a matched row is a changed row on MySQL too
+        return $this->db->createCommand()->update(
+            $this->table,
+            array_intersect_key($row, array_flip(self::CONTENT_COLUMNS)),
+            $this->scoped([
+                'and',
+                ExactId::condition($this->db, $seen->id),
+                ['store_name' => $seen->storeName, 'relative_path' => $seen->relativePath],
+            ]),
+        )->execute() > 0;
     }
 
     /**

@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.0.2 — 2026-12-31
+
+- **Fixed:** `filestorage:deduplicate` wrote each row back from the copy it had read, up to 500 files earlier. A description
+  edited meanwhile went back to the old text, and a file removed between the copy and the commit existed again, both with a
+  success report. It now changes only the columns that describe the bytes (`relative_path`, `external_id`, `size`,
+  `content_hash`, `blob_id`, `updated_at`), and only while the row still points at the object it was read with; otherwise
+  the row fails with "was removed or moved while it was being migrated" (#34).
+
 ## 1.0.1 — 2026-12-31
 
 - **Fixed:** two transactions that dropped the last two holders of a blob at the same moment — simultaneous `remove()`

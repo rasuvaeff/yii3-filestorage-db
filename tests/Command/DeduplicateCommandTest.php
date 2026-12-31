@@ -1144,6 +1144,100 @@ final class DeduplicateCommandTest
     }
 
     /**
+     * The page is read before the first object is copied, so an edit has all
+     * that time to land. The migration wrote its own old copy of the row.
+     */
+    public function anEditMadeWhileTheRowIsMigratedStays(): void
+    {
+        $file = $this->store('a', 'hello', description: 'old text');
+
+        $tester = $this->run(['--apply' => true], ledger: $this->ledgerWithAWriterBeforeTheCommit(function () use ($file): void {
+            $this->repository->save(File::create(
+                id: $file->id,
+                storeName: $file->storeName,
+                groupName: $file->groupName,
+                relativePath: $file->relativePath,
+                originalName: 'renamed.txt',
+                size: $file->size,
+                createdAt: $file->createdAt,
+                mimeType: 'text/plain',
+                description: 'new text',
+                metadata: ['alt' => 'new'],
+            ));
+        }));
+
+        $row = $this->repository->find('a');
+        Assert::same($tester->getStatusCode(), Command::SUCCESS);
+        Assert::same($row?->description, 'new text');
+        Assert::same($row?->originalName, 'renamed.txt');
+        Assert::same($row?->mimeType, 'text/plain');
+        Assert::same($row?->metadata, ['alt' => 'new']);
+        Assert::same($row?->relativePath, $this->blobFor('common', 'hello')->relativePath());
+        Assert::same($row?->contentHash, hash('sha256', 'hello'));
+        Assert::equals($row?->updatedAt, $this->at('01:00'));
+        Assert::same($this->ledger->find($this->blobFor('common', 'hello'))?->referenceCount, 1);
+    }
+
+    public function aFileRemovedWhileItIsMigratedStaysRemoved(): void
+    {
+        $this->store('a', 'hello');
+
+        $tester = $this->run(['--apply' => true], ledger: $this->ledgerWithAWriterBeforeTheCommit(function (): void {
+            $this->repository->delete('a');
+        }));
+
+        $blob = $this->ledger->find($this->blobFor('common', 'hello'));
+        Assert::same($tester->getStatusCode(), Command::FAILURE);
+        Assert::string($this->display($tester))
+            ->contains('failed a: File "a" was removed or moved while it was being migrated');
+        Assert::null($this->repository->find('a'));
+        Assert::same($blob?->state, BlobState::PendingDelete);
+        Assert::same($blob?->reservationCount, 0);
+    }
+
+    #[DataProvider('movedRowProvider')]
+    public function aRowMovedWhileItIsMigratedKeepsItsNewObject(string $storeName, ?string $path): void
+    {
+        $file = $this->store('a', 'hello');
+        $path ??= $file->relativePath;
+
+        $tester = $this->run(['--apply' => true], ledger: $this->ledgerWithAWriterBeforeTheCommit(function () use ($storeName, $path): void {
+            $this->database->db->createCommand()
+                ->update('filestorage_file', ['store_name' => $storeName, 'relative_path' => $path], ['id' => 'a'])
+                ->execute();
+        }));
+
+        Assert::same($tester->getStatusCode(), Command::FAILURE);
+        Assert::same($this->repository->find('a')?->storeName, $storeName);
+        Assert::same($this->repository->find('a')?->relativePath, $path);
+    }
+
+    public static function movedRowProvider(): iterable
+    {
+        yield 'to another path' => ['upload', 'replaced/original.txt'];
+        yield 'to another store' => ['archive', null];
+    }
+
+    /**
+     * The first transaction of a migrated row is its reservation, the second
+     * one writes the row.
+     */
+    private function ledgerWithAWriterBeforeTheCommit(\Closure $writer): DbBlobLedger
+    {
+        $connection = new InterceptingConnection($this->database->db);
+        $transactions = 0;
+        $connection->onTransaction = static function (\Closure $proceed) use (&$transactions, $writer): mixed {
+            if (++$transactions === 2) {
+                $writer();
+            }
+
+            return $proceed();
+        };
+
+        return new DbBlobLedger($connection, $this->repository, new StaticClock($this->at('00:00')));
+    }
+
+    /**
      * A collector holding one content stopped the whole run, without a summary
      * and without a cursor.
      */

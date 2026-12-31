@@ -15,12 +15,12 @@ use Rasuvaeff\Yii3Filestorage\Path\ContentAddressedKeyGeneratorInterface;
 use Rasuvaeff\Yii3Filestorage\Path\Sha256KeyGenerator;
 use Rasuvaeff\Yii3Filestorage\Repository\FileScopeProviderInterface;
 use Rasuvaeff\Yii3Filestorage\Store\BlobId;
-use Rasuvaeff\Yii3Filestorage\Store\BlobLedgerInterface;
 use Rasuvaeff\Yii3Filestorage\Store\ContentAddressableStoreInterface;
 use Rasuvaeff\Yii3Filestorage\Store\StoredObjectId;
 use Rasuvaeff\Yii3Filestorage\Store\StoreRegistry;
 use Rasuvaeff\Yii3Filestorage\Upload;
 use Rasuvaeff\Yii3FilestorageDb\ContentKeyCheck;
+use Rasuvaeff\Yii3FilestorageDb\DbBlobLedger;
 use Rasuvaeff\Yii3FilestorageDb\DbRepository;
 use Rasuvaeff\Yii3FilestorageDb\DedupScope;
 use Rasuvaeff\Yii3FilestorageDb\DedupSettings;
@@ -46,8 +46,9 @@ use Throwable;
  * 1. read the object the row points at, and hash it;
  * 2. `reserve()` the content key, so no collector can take it mid-flight;
  * 3. `putIfAbsent()` — a no-op when a previously migrated row already shared it;
- * 4. `commit()`, which repoints the row and records the reference in one
- *    transaction;
+ * 4. `DbBlobLedger::repoint()`, which records the reference and changes only
+ *    the columns that describe the bytes, in one transaction. A row removed
+ *    or moved since the page was read fails, and is not brought back;
  * 5. `release()` on any failure, which schedules rather than deletes.
  *
  * **The old unique object is left behind on purpose.** It becomes an orphan the
@@ -82,7 +83,7 @@ final class DeduplicateCommand extends Command
     public function __construct(
         private readonly StoreRegistry $stores,
         private readonly DbRepository $repository,
-        private readonly BlobLedgerInterface $ledger,
+        private readonly DbBlobLedger $ledger,
         private readonly StreamFactoryInterface $streams,
         private readonly ClockInterface $clock,
         private readonly ?FileScopeProviderInterface $scopes = null,
@@ -467,10 +468,12 @@ final class DeduplicateCommand extends Command
             );
 
             // Same id, same group, same metadata: this is the same file, at a
-            // new physical address. `commit()` writes it through the repository,
-            // so the tenant predicate still applies and the reference lands in
-            // the same transaction.
-            $this->ledger->commit($reservation, File::create(
+            // new physical address. `repoint()` writes it through the
+            // repository, so the tenant predicate still applies and the
+            // reference lands in the same transaction. Of this copy it takes
+            // the columns that describe the bytes, no other: the row was read
+            // up to a page ago and may have been edited since.
+            $this->ledger->repoint($reservation, $file, File::create(
                 id: $file->id,
                 storeName: $file->storeName,
                 groupName: $file->groupName,

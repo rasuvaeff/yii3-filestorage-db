@@ -544,12 +544,18 @@ a row is read — zero used to lift the cap in one and mean "one row" in the
 other.
 
 Per row it reads the object, hashes it, reserves the content key, publishes with
-`putIfAbsent()`, and repoints the row through `commit()` — the same protocol a
-live `add()` uses, so a crash anywhere leaves either the old row or the new one,
-never a row pointing at nothing. A second run over the same range is a no-op: a
+`putIfAbsent()`, and repoints the row in the transaction that records the
+reference — the same protocol a live `add()` uses, so a crash anywhere leaves
+either the old row or the new one, never a row pointing at nothing. The
+application may keep running: only the columns that describe the bytes change,
+so an edit made meanwhile stays, and a row that was removed or moved since it
+was read fails (`failed <id>: … was removed or moved while it was being
+migrated`) instead of coming back. An application that itself saves a `File` it
+read before the migration writes the old path back; the row then keeps its old
+object, and the next run moves it again. A second run over the same range is a no-op: a
 row already at its content key is recognised and skipped. A run with a
 different key — another `--scope`, key generator or `extensionOverrides` —
-moves already-shared rows again, and `commit()` schedules the blob each row
+moves already-shared rows again, and schedules the blob each row
 left, so `filestorage:gc` collects it after the grace period.
 
 A read that returns nothing before the end of the object — a stalled source —
