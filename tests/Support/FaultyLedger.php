@@ -21,17 +21,31 @@ use Rasuvaeff\Yii3Filestorage\Store\BlobReservation;
  */
 final readonly class FaultyLedger implements BlobLedgerInterface
 {
+    /** @var \ArrayObject<int, BlobId> */
+    private \ArrayObject $finds;
+
     public function __construct(
         private BlobLedgerInterface $inner,
         private bool $commit = false,
         private bool $release = false,
         private bool $find = false,
         private bool $releaseFile = false,
-    ) {}
+        private ?\Throwable $reserve = null,
+        /** the write lands, and only the reply is lost */
+        private bool $landed = false,
+        /** the first call of find() is answered */
+        private bool $findLater = false,
+    ) {
+        $this->finds = new \ArrayObject();
+    }
 
     #[Override]
     public function reserve(BlobId $blob, string $contentHash, int $size, DateTimeImmutable $expiresAt): BlobReservation
     {
+        if ($this->reserve instanceof \Throwable) {
+            throw $this->reserve;
+        }
+
         return $this->inner->reserve($blob, $contentHash, $size, $expiresAt);
     }
 
@@ -39,6 +53,10 @@ final readonly class FaultyLedger implements BlobLedgerInterface
     public function commit(BlobReservation $reservation, File $file, DateTimeImmutable $deleteAfter): void
     {
         if ($this->commit) {
+            if ($this->landed) {
+                $this->inner->commit($reservation, $file, $deleteAfter);
+            }
+
             throw new \RuntimeException('commit failed');
         }
 
@@ -59,6 +77,10 @@ final readonly class FaultyLedger implements BlobLedgerInterface
     public function releaseFile(string $fileId, DateTimeImmutable $deleteAfter): bool
     {
         if ($this->releaseFile) {
+            if ($this->landed) {
+                $this->inner->releaseFile($fileId, $deleteAfter);
+            }
+
             throw new \RuntimeException('releaseFile failed');
         }
 
@@ -68,7 +90,9 @@ final readonly class FaultyLedger implements BlobLedgerInterface
     #[Override]
     public function find(BlobId $blob): ?BlobRecord
     {
-        if ($this->find) {
+        $this->finds->append($blob);
+
+        if ($this->find || ($this->findLater && \count($this->finds) > 1)) {
             throw new \RuntimeException('the ledger cannot be read');
         }
 

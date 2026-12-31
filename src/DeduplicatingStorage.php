@@ -185,9 +185,9 @@ final readonly class DeduplicatingStorage implements ProxyUrlAwareStorageInterfa
             throw $e;
         } catch (Throwable $e) {
             // A stream that throws while it is read, or cannot be rewound
-            // after it was, is this add failing — and `add()` promises
-            // AddException for that, not the stream's own exception.
-            throw new AddException('Failed to read the upload while hashing it', 0, $e);
+            // after it was, is an upload that could not be read, and `add()`
+            // promises this exception for it, not the stream's own.
+            throw new UploadFailedException('Could not hash upload: the stream cannot be read', 0, $e);
         }
 
         if ($digest === null) {
@@ -231,24 +231,36 @@ final readonly class DeduplicatingStorage implements ProxyUrlAwareStorageInterfa
     {
         try {
             $file = $this->unique->find($id);
-            $released = $this->ledger->releaseFile($id, $this->clock->now()->add($this->settings->deleteGracePeriod));
+            $shared = $file instanceof File && $this->isShared($file);
+            $deleteAfter = $this->clock->now()->add($this->settings->deleteGracePeriod);
         } catch (Throwable $e) {
-            // nothing was removed: the row and its bytes are both still there
-            throw new FileNotRemovedException("Failed to release file \"{$id}\"", 0, $e);
+            throw new FileNotRemovedException("File \"{$id}\" could not be looked up, nothing was removed", 0, $e);
         }
 
-        if (!$released || !$file instanceof File) {
+        try {
+            $released = $this->ledger->releaseFile($id, $deleteAfter);
+        } catch (Throwable $e) {
+            if (!$file instanceof File || !$this->isGone($id, $e)) {
+                // nothing was removed: the row and its bytes are both still there
+                throw new FileNotRemovedException("Failed to release file \"{$id}\"", 0, $e);
+            }
+
+            $released = true;
+        }
+
+        // A blob stays one after the release: its bytes belong to the collector.
+        if (!$released || !$file instanceof File || $shared) {
             return $released;
         }
 
         try {
-            // Decided on the path the row was read with. A shared row's path
-            // is a ledger blob, and those bytes belong to the collector. A row
+            // Asked again on the path the row was read with: another add may
+            // have made a blob of these bytes in the meantime. A row
             // that `filestorage:deduplicate` repointed between the read and
             // the release was read at its old unique path — an orphan from
             // that moment on, so deleting it is what the sweep would have done
             // later.
-            if ($this->ledger->find(BlobId::create($file->storeName, $file->relativePath)) !== null) {
+            if ($this->isShared($file)) {
                 return true;
             }
 
@@ -268,6 +280,27 @@ final readonly class DeduplicatingStorage implements ProxyUrlAwareStorageInterfa
         }
 
         return true;
+    }
+
+    private function isShared(File $file): bool
+    {
+        return $this->ledger->find(BlobId::create($file->storeName, $file->relativePath)) !== null;
+    }
+
+    /**
+     * A failed release may have landed: a connection can drop after the
+     * commit. The row tells. When it cannot be read either, nobody knows, and
+     * the failure is passed on as it is.
+     *
+     * @param non-empty-string $id
+     */
+    private function isGone(string $id, Throwable $failure): bool
+    {
+        try {
+            return !$this->unique->find($id) instanceof File;
+        } catch (Throwable) {
+            throw $failure;
+        }
     }
 
     #[Override]
@@ -383,12 +416,18 @@ final readonly class DeduplicatingStorage implements ProxyUrlAwareStorageInterfa
             metadata: $metadata,
         );
 
-        $reservation = $this->ledger->reserve(
-            blob: $blob,
-            contentHash: $hash,
-            size: $size,
-            expiresAt: $now->add($this->settings->reservationTtl),
-        );
+        try {
+            $reservation = $this->ledger->reserve(
+                blob: $blob,
+                contentHash: $hash,
+                size: $size,
+                expiresAt: $now->add($this->settings->reservationTtl),
+            );
+        } catch (BlobBusyException $e) {
+            throw $e;
+        } catch (Throwable $e) {
+            throw new AddException("Failed to reserve \"{$blob->key()}\"", 0, $e);
+        }
 
         try {
             $result = $this->store->putIfAbsent(
@@ -427,6 +466,8 @@ final readonly class DeduplicatingStorage implements ProxyUrlAwareStorageInterfa
             // reported — on MariaDB inside an application transaction it fails
             // on the very snapshot conflict the commit did. The reservation
             // expires on its own, and `filestorage:gc` sweeps it then.
+            $this->undoCommit($draft);
+
             try {
                 $this->ledger->release($reservation, $this->clock->now()->add($this->settings->deleteGracePeriod));
             } catch (Throwable) {
@@ -438,6 +479,27 @@ final readonly class DeduplicatingStorage implements ProxyUrlAwareStorageInterfa
         }
 
         return $file;
+    }
+
+    /**
+     * A failed commit may have landed: the caller is told that the add failed
+     * and never learns the id, so the row would keep the bytes forever. A row
+     * of the same id that this add did not write is somebody else's.
+     */
+    private function undoCommit(File $draft): void
+    {
+        try {
+            $row = $this->unique->find($draft->id);
+            if ($row instanceof File
+                && $row->relativePath === $draft->relativePath
+                && $row->storeName === $draft->storeName
+                && $row->createdAt == $draft->createdAt
+            ) {
+                $this->ledger->releaseFile($draft->id, $this->clock->now()->add($this->settings->deleteGracePeriod));
+            }
+        } catch (Throwable) {
+            // The caller is already being handed the original failure.
+        }
     }
 
     /**

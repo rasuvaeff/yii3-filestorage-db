@@ -289,8 +289,9 @@ with a fresh `Upload`; a crashed collector keeps the blob busy for its lease
 the base facade's `add()` into this same store. `remove()`: `releaseFile()`;
 shared bytes are never deleted there, a unique-path row's object is deleted as
 the base facade would. `false`: no such file. `FileNotRemovedException`: the
-release failed, nothing was removed. `RemoveException`: the row is gone, its
-unique object was left. Everything else delegates to the base facade.
+release failed and the row is still there, nothing was removed.
+`RemoveException`: the row is gone, its unique object was left. The release
+failed and the row cannot be read either: the failure as it is. Everything else delegates to the base facade.
 
 Content key: `sha/<tenant>/<group>/…` under `TenantGroup`, where `<tenant>` is
 32 hex characters of SHA-256 of the tenant id (`shared` without a provider).

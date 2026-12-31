@@ -259,8 +259,9 @@ final class ContentAddressableInMemoryStore implements ContentAddressableStoreIn
         $stream = $this->inner->stream($file);
 
         if ($stream instanceof StreamInterface && $this->nextStreamWrapper instanceof Closure) {
-            $stream = ($this->nextStreamWrapper)($stream);
+            $wrapper = $this->nextStreamWrapper;
             $this->nextStreamWrapper = null;
+            $stream = $wrapper($stream);
         }
 
         if ($stream instanceof StreamInterface && isset($this->streamWrappers[$file->relativePath])) {

@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of two files with the same content, a removal and an expiring reservation — each still saw the other's holder, and
   neither scheduled the blob: it stayed in the store forever, without an error. The ledger locks the blob row first
   now, so the second one waits for the first. Blobs left behind before the upgrade are not found by this (#30).
+- **Fixed:** `remove()` said "nothing was removed" (`FileNotRemovedException`) when only the reply to COMMIT was lost.
+  The row is read again: gone means removed. When it cannot be read either, the failure is passed on as it is (#32).
+- **Fixed:** `remove()` of a shared file no longer calls its object an orphan when the ledger cannot be read after the
+  release: other rows may use that object. A ledger that cannot be read before it means that nothing is removed (#32).
+- **Fixed:** `add()` takes back a row whose COMMIT landed although it failed. The caller got `AddException` and the row
+  kept its bytes forever (#32).
+- **Fixed:** `add()` throws the exceptions the interface promises: `AddException` when the reservation fails, not the
+  driver's own, and `UploadFailedException` when the upload cannot be read, as the core does; it was `AddException`
+  (#32).
+- **Fixed:** `filestorage:deduplicate` counts a row as failed and goes on when `gc` is deleting its content or the store
+  cannot open its object. It used to stop without a summary and without the cursor to resume from (#32).
 
 ## 1.0.0 — 2026-12-27
 

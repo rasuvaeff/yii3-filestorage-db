@@ -489,7 +489,9 @@ unpinned generator.
 `FileNotRemovedException` when nothing was removed — the release failed, the
 row and its bytes are both still there. `RemoveException` only for the other
 half: the row is gone and the object of a unique-path row could not be deleted,
-an orphan for `filestorage:gc --orphans`.
+an orphan for `filestorage:gc --orphans`. A release can land although it failed,
+when only the reply to COMMIT is lost, so the row is read again to tell. When it
+cannot be read either, the failure of the database reaches you as it is.
 
 ### What it does not do
 
