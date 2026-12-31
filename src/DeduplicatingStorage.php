@@ -490,7 +490,8 @@ final readonly class DeduplicatingStorage implements ProxyUrlAwareStorageInterfa
     {
         try {
             $row = $this->unique->find($draft->id);
-            if ($row?->relativePath === $draft->relativePath
+            if ($row instanceof File
+                && $row->relativePath === $draft->relativePath
                 && $row->storeName === $draft->storeName
                 && $row->createdAt == $draft->createdAt
             ) {
