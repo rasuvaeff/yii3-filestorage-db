@@ -1144,6 +1144,44 @@ final class DeduplicateCommandTest
     }
 
     /**
+     * A collector holding one content stopped the whole run, without a summary
+     * and without a cursor.
+     */
+    public function aRowWhoseContentIsBeingDeletedFailsAloneAndTheRunGoesOn(): void
+    {
+        $blob = $this->blobFor('common', 'hello');
+        $this->ledger->release(
+            $this->ledger->reserve($blob, hash('sha256', 'hello'), 5, $this->at('00:10')),
+            $this->at('00:00'),
+        );
+        Assert::notNull($this->ledger->claimForDeletion($this->at('00:30'), $this->at('05:00')));
+        $this->store('a', 'hello');
+        $this->store('b', 'other');
+
+        $tester = $this->run(['--apply' => true]);
+        $display = $this->display($tester);
+
+        Assert::same($tester->getStatusCode(), Command::FAILURE);
+        Assert::string($display)->contains('failed a: Blob "' . $blob->key() . '" is being deleted');
+        Assert::string($display)->contains('Migrated 1 of 2 rows; 0 already shared, 0 skipped, 1 failed.');
+        Assert::string($display)->contains('Last id: b — resume with --after=b');
+    }
+
+    public function anObjectTheStoreCannotOpenFailsAloneAndTheRunGoesOn(): void
+    {
+        $this->store('a', 'hello');
+        $this->store('b', 'other');
+        $this->store->wrapNextStream(static fn(): never => throw new \RuntimeException('permission denied'));
+
+        $tester = $this->run(['--apply' => true]);
+        $display = $this->display($tester);
+
+        Assert::same($tester->getStatusCode(), Command::FAILURE);
+        Assert::string($display)->contains('failed a: permission denied');
+        Assert::string($display)->contains('Migrated 1 of 2 rows; 0 already shared, 0 skipped, 1 failed.');
+    }
+
+    /**
      * The tenant segment of a content key changed from 16 hex characters of
      * xxh128 to 32 of SHA-256, so a store deduplicated before the change holds
      * its blobs at keys no new upload computes. Running the command again is

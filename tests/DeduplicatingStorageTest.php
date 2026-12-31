@@ -9,6 +9,7 @@ use DateTimeImmutable;
 use Nyholm\Psr7\Factory\Psr17Factory;
 use Psr\Http\Message\StreamInterface;
 use Rasuvaeff\Yii3Filestorage\Exception\AddException;
+use Rasuvaeff\Yii3Filestorage\Exception\BlobBusyException;
 use Rasuvaeff\Yii3Filestorage\Exception\FileNotRemovedException;
 use Rasuvaeff\Yii3Filestorage\Exception\InvalidConfigException;
 use Rasuvaeff\Yii3Filestorage\Exception\PolicyViolationException;
@@ -53,6 +54,7 @@ use Rasuvaeff\Yii3FilestorageDb\Tests\Support\FixedIdGenerator;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\FixedKeyGenerator;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\FixedScope;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\ForwardingStorage;
+use Rasuvaeff\Yii3FilestorageDb\Tests\Support\InterceptingConnection;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\NoMimeTypeDetector;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\PinnedProxyUrls;
 use Rasuvaeff\Yii3FilestorageDb\Tests\Support\ProxyAwareForwardingStorage;
@@ -432,7 +434,7 @@ final class DeduplicatingStorageTest
             'The blob ledger and the file repository are on different database connections, so committing a '
             . 'file row and its blob reference would be two transactions rather than one — a crash between '
             . 'them leaves a row with no reference, or a reference with no row. Bind one '
-            . 'Yiisoft\\Db\\Connection\\ConnectionInterface and give it to both',
+            . (\Yiisoft\Db\Connection\ConnectionInterface::class . ' and give it to both'),
         );
 
         try {
@@ -742,13 +744,195 @@ final class DeduplicatingStorageTest
      */
     public function aLedgerFailingAfterTheReleaseIsARemoveException(): void
     {
-        $ledger = new DbBlobLedger($this->database->db, $this->repository, new StaticClock($this->at('00:00')));
-        $storage = $this->direct(store: $this->store, keys: new \Rasuvaeff\Yii3Filestorage\Path\Sha256KeyGenerator(), ledger: new FaultyLedger($ledger, find: true));
+        $storage = $this->direct(store: $this->store, keys: new Sha256KeyGenerator(), ledger: new FaultyLedger($this->ledger, findLater: true));
+        $this->repository->save(SqliteDatabase::file('own', relativePath: 'g/unique/original'));
+
+        Expect::exception(RemoveException::class)->withMessageContaining('Removed metadata for "own"');
+
+        $storage->remove('own');
+    }
+
+    /**
+     * The bytes of a shared row belong to the collector whatever happens after
+     * the release: calling them an orphan is wrong, other rows use them.
+     */
+    public function aLedgerFailingAfterTheReleaseOfASharedRowIsNoFailure(): void
+    {
+        $storage = $this->direct(store: $this->store, keys: new Sha256KeyGenerator(), ledger: new FaultyLedger($this->ledger, findLater: true));
         $file = $this->storage->add($this->upload('hello'));
+        $other = $this->storage->add($this->upload('hello'));
 
-        Expect::exception(RemoveException::class);
+        Assert::true($storage->remove($file->id));
+        Assert::null($this->repository->find($file->id));
+        Assert::same($this->store->bytesAt($other->relativePath), 'hello');
+    }
 
-        $storage->remove($file->id);
+    public function aLedgerThatCannotBeReadBeforeTheReleaseRemovesNothing(): void
+    {
+        $storage = $this->direct(store: $this->store, keys: new Sha256KeyGenerator(), ledger: new FaultyLedger($this->ledger, find: true));
+        $file = $this->storage->add($this->upload('hello'));
+        $refused = null;
+
+        try {
+            $storage->remove($file->id);
+        } catch (FileNotRemovedException $e) {
+            $refused = $e;
+        }
+
+        Assert::same($refused?->getMessage(), sprintf('File "%s" could not be looked up, nothing was removed', $file->id));
+        Assert::same($refused?->getCode(), 0);
+        Assert::same($refused?->getPrevious()?->getMessage(), 'the ledger cannot be read');
+        Assert::same($this->repository->find($file->id)?->id, $file->id);
+    }
+
+    /**
+     * The connection dropped after the COMMIT: the release is done, and
+     * "nothing was removed" would be false.
+     */
+    public function aReleaseThatLandedAlthoughItFailedIsARemoval(): void
+    {
+        $storage = $this->direct(store: $this->store, keys: new Sha256KeyGenerator(), ledger: new FaultyLedger($this->ledger, releaseFile: true, landed: true));
+        $shared = $this->storage->add($this->upload('hello'));
+        $this->repository->save(SqliteDatabase::file('own', relativePath: 'g/unique/original'));
+
+        Assert::true($storage->remove($shared->id));
+        Assert::null($this->repository->find($shared->id));
+        Assert::same($this->ledger->find($this->blobOf($shared->relativePath))?->state, BlobState::PendingDelete);
+        Assert::true($storage->remove('own'));
+        Assert::null($this->repository->find('own'));
+    }
+
+    /**
+     * Neither the release nor the row afterwards answers: nobody knows, and
+     * the failure goes out as it is.
+     */
+    public function aReleaseNobodyCanTellTheOutcomeOfIsPassedOnAsItIs(): void
+    {
+        $connection = new InterceptingConnection($this->database->db);
+        $file = $this->storage->add($this->upload('hello'));
+        $failure = new \RuntimeException('connection lost');
+        $connection->onTransaction = static function () use ($connection, $failure): never {
+            $connection->onCreateCommand = static fn(): never => throw new \LogicException('still no connection');
+
+            throw $failure;
+        };
+        $repository = new DbRepository($connection);
+        $clock = new StaticClock($this->at('00:00'));
+        $storage = new DeduplicatingStorage(
+            unique: $this->baseStorage(new StoreRegistry([$this->store]), $repository),
+            ledger: new DbBlobLedger($connection, $repository, $clock),
+            store: $this->store,
+            keys: new Sha256KeyGenerator(),
+            mimeTypeDetector: new FinfoMimeTypeDetector(),
+            idGenerator: new Uuid7IdGenerator($clock),
+            policies: new PolicyRegistry(),
+            clock: $clock,
+        );
+        $thrown = null;
+
+        try {
+            $storage->remove($file->id);
+        } catch (\Throwable $e) {
+            $thrown = $e;
+        }
+
+        Assert::same($thrown, $failure);
+    }
+
+    public function aFailureToReleaseAFileThatIsNotThereRemovedNothing(): void
+    {
+        $storage = $this->direct(store: $this->store, keys: new Sha256KeyGenerator(), ledger: new FaultyLedger($this->ledger, releaseFile: true));
+
+        Expect::exception(FileNotRemovedException::class)->withMessage('Failed to release file "missing"');
+
+        $storage->remove('missing');
+    }
+
+    /**
+     * The caller is told that the add failed and never learns the id, so a row
+     * that landed all the same would keep its bytes forever.
+     */
+    public function aCommitThatLandedAlthoughItFailedIsUndone(): void
+    {
+        $storage = $this->direct(store: $this->store, keys: new Sha256KeyGenerator(), ledger: new FaultyLedger($this->ledger, commit: true, landed: true));
+
+        try {
+            $storage->add($this->upload('hello'));
+            Assert::fail('Expected AddException');
+        } catch (AddException $e) {
+            Assert::same($e->getPrevious()?->getMessage(), 'commit failed');
+        }
+
+        Assert::same(iterator_to_array($this->repository->files(), preserve_keys: false), []);
+        $lease = $this->ledger->claimForDeletion($this->at('23:00'), $this->at('23:05'));
+        Assert::notNull($lease);
+    }
+
+    /**
+     * An id generator that repeats itself: the row under the id is not the one
+     * this add wrote, and stays.
+     */
+    #[DataProvider('foreignRowProvider')]
+    public function aFailedCommitLeavesARowItDidNotWrite(string $contents, string $time): void
+    {
+        $first = $this->factory(idGenerator: new FixedIdGenerator('taken'))->create()->add($this->upload('hello'));
+        $clock = new StaticClock($this->at($time));
+        $storage = new DeduplicatingStorage(
+            unique: $this->baseStorage(new StoreRegistry([$this->store]), $this->repository),
+            ledger: new FaultyLedger($this->ledger, commit: true),
+            store: $this->store,
+            keys: new Sha256KeyGenerator(),
+            mimeTypeDetector: new FinfoMimeTypeDetector(),
+            idGenerator: new FixedIdGenerator('taken'),
+            policies: new PolicyRegistry(),
+            clock: $clock,
+        );
+
+        try {
+            $storage->add($this->upload($contents));
+            Assert::fail('Expected AddException');
+        } catch (AddException) {
+        }
+
+        Assert::same($this->repository->find('taken')?->relativePath, $first->relativePath);
+    }
+
+    public static function foreignRowProvider(): iterable
+    {
+        yield 'other bytes' => ['other', '00:00'];
+        yield 'the same bytes, added at another time' => ['hello', '00:01'];
+    }
+
+    public function aReservationThatFailsIsAnAddException(): void
+    {
+        $failure = new \RuntimeException('server has gone away');
+        $storage = $this->direct(store: $this->store, keys: new Sha256KeyGenerator(), ledger: new FaultyLedger($this->ledger, reserve: $failure));
+
+        try {
+            $storage->add($this->upload('hello'));
+            Assert::fail('Expected AddException');
+        } catch (AddException $e) {
+            Assert::string($e->getMessage())->contains('Failed to reserve "upload:');
+            Assert::same($e->getCode(), 0);
+            Assert::same($e->getPrevious(), $failure);
+        }
+
+        Assert::same($this->store->writeCount(), 0);
+    }
+
+    public function aBusyBlobIsReportedAsItIs(): void
+    {
+        $busy = new BlobBusyException('being deleted');
+        $storage = $this->direct(store: $this->store, keys: new Sha256KeyGenerator(), ledger: new FaultyLedger($this->ledger, reserve: $busy));
+        $thrown = null;
+
+        try {
+            $storage->add($this->upload('hello'));
+        } catch (BlobBusyException $e) {
+            $thrown = $e;
+        }
+
+        Assert::same($thrown, $busy);
     }
 
     /**
@@ -1244,11 +1428,11 @@ final class DeduplicatingStorageTest
     }
 
     /**
-     * A stream that cannot be rewound after hashing is the add failing, and
-     * the caller is promised an `AddException` for that — not the stream's
-     * own exception.
+     * A stream that cannot be rewound after hashing is an upload that could
+     * not be read, and the caller is promised `UploadFailedException` for that,
+     * not the stream's own exception.
      */
-    public function aStreamThatCannotBeRewoundIsAnAddException(): void
+    public function aStreamThatCannotBeRewoundIsAnUploadFailedException(): void
     {
         $stream = new SpyStream($this->factory->createStream('hello'), rewindFailsAfterRead: true);
         // no detector: it reads the head and rewinds too, exactly as in the
@@ -1257,9 +1441,9 @@ final class DeduplicatingStorageTest
 
         try {
             $storage->add(Upload::fromStream($stream, 'a.txt', $this->factory));
-            Assert::fail('Expected AddException');
-        } catch (AddException $e) {
-            Assert::same($e->getMessage(), 'Failed to read the upload while hashing it');
+            Assert::fail('Expected UploadFailedException');
+        } catch (UploadFailedException $e) {
+            Assert::same($e->getMessage(), 'Could not hash upload: the stream cannot be read');
             Assert::same($e->getCode(), 0);
             Assert::instanceOf($e->getPrevious(), \RuntimeException::class);
         }

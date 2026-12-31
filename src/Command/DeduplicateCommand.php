@@ -349,7 +349,12 @@ final class DeduplicateCommand extends Command
             return Outcome::Skipped;
         }
 
-        $stream = $store->stream($file);
+        try {
+            $stream = $store->stream($file);
+        } catch (Throwable $e) {
+            return $this->failed($io, $file, $e);
+        }
+
         if ($stream === null) {
             $io->text(sprintf('  unreadable: %s', $file->id));
 
@@ -364,9 +369,7 @@ final class DeduplicateCommand extends Command
             // Before anything is reserved or written: the row keeps its
             // object, hash and size, and the run goes on to the summary and
             // the resume cursor.
-            $io->text(sprintf('  failed %s: %s', $file->id, $e->getMessage()));
-
-            return Outcome::Failed;
+            return $this->failed($io, $file, $e);
         }
 
         // Checked again against the *counted* number. The pre-check above uses
@@ -433,12 +436,18 @@ final class DeduplicateCommand extends Command
         int $size,
         ?int $maxBytes,
     ): Outcome {
-        $reservation = $this->ledger->reserve(
-            blob: $blob,
-            contentHash: $hash,
-            size: $size,
-            expiresAt: $this->clock->now()->add($this->settings->reservationTtl),
-        );
+        try {
+            $reservation = $this->ledger->reserve(
+                blob: $blob,
+                contentHash: $hash,
+                size: $size,
+                expiresAt: $this->clock->now()->add($this->settings->reservationTtl),
+            );
+        } catch (Throwable $e) {
+            // Nothing is reserved yet. Often a collector is deleting this very
+            // content: one row to run again, not a reason to stop.
+            return $this->failed($io, $file, $e);
+        }
 
         try {
             // Re-read rather than reuse the hashing stream: the object is the
@@ -504,6 +513,13 @@ final class DeduplicateCommand extends Command
         }
 
         return Outcome::Moved;
+    }
+
+    private function failed(SymfonyStyle $io, File $file, Throwable $e): Outcome
+    {
+        $io->text(sprintf('  failed %s: %s', $file->id, $e->getMessage()));
+
+        return Outcome::Failed;
     }
 
     /**

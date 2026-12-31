@@ -274,7 +274,9 @@ MSI without any test getting worse.
   xxh128 needed an UPGRADE.md step and a second `filestorage:deduplicate` run.
 - **`remove()` names two different outcomes.** A release that fails removed
   nothing: `FileNotRemovedException`. The row released and the unique object
-  left behind: `RemoveException`. Do not merge them back.
+  left behind: `RemoveException`. Do not merge them back. A failed release or
+  commit may have landed (the reply to COMMIT was lost), so `remove()` and
+  `undoCommit()` read the row again before they decide (#32).
 - **`DeduplicateCommand` lives here, not in core.** It must produce
   byte-identical content keys to the `DeduplicatingStorage` the application
   configured — same `DedupScope`, same scope provider — and it commits through a
